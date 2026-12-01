@@ -5,13 +5,14 @@ from pathlib import Path
 from .source_security_scan import scan
 
 
-def recheck(research_root: Path, relative_path: str, original: dict) -> dict:
+def recheck(research_root: Path, relative_path: str, original: dict,
+            authorization_check=None) -> dict:
     if (type(original) is not dict
             or original.get("profile") != "offline_source_security_v1"
             or type(original.get("findings")) is not list
             or type(original.get("source_manifest_sha256")) is not str):
         raise ValueError("A completed source-security result is required")
-    current = scan(research_root, relative_path)
+    current = scan(research_root, relative_path, authorization_check)
     current_ids = {item.get("id") for item in current["findings"]
                    if isinstance(item, dict) and type(item.get("id")) is str}
     observations = []

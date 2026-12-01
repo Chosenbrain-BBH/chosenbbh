@@ -19,7 +19,8 @@ from chosenbbh.authorized_targets import AuthorizedTargets
 from chosenbbh.control import ControlStore
 from chosenbbh.database import (initialize_database, make_engine, users,
     system_controls, emergency_stop_locks, owned_web_probe_jobs,
-    owned_web_recheck_jobs)
+    owned_web_recheck_jobs, source_security_jobs,
+    source_security_recheck_jobs)
 from chosenbbh.http_limits import RequestBodyLimitMiddleware
 from chosenbbh.jobs import ResearchQueue
 from chosenbbh.research import RepositoryGrant
@@ -30,6 +31,9 @@ from chosenbbh.owned_web_recheck_jobs import RECHECK_LEASE_SECONDS
 from chosenbbh.owned_web_reports import markdown
 from chosenbbh.spending import Spending
 from chosenbbh.source_security_scan import SourceSecurityFailed, _bandit, scan
+from chosenbbh.source_projects import SourceProjects
+from chosenbbh.source_security_jobs import SourceSecurityJobs
+from chosenbbh.source_security_recheck_jobs import SourceSecurityRecheckJobs
 from chosenbbh.teams import Teams
 
 
@@ -361,6 +365,91 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                     owned_web_probe_jobs.c.error_code).where(
                     owned_web_probe_jobs.c.id == job_id)).one()
             self.assertEqual(tuple(row), ('cancelled', 'emergency_stop'))
+            engine.dispose()
+
+    def test_source_revocation_stops_running_scan_without_saving_result(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            research = root / 'research'
+            (research / 'project').mkdir(parents=True)
+            (research / 'project/app.py').write_text('print("bounded")\n')
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            owner_id = accounts.bootstrap_owner(
+                'owner@example.test', 'controlled-owner-password')
+            owner = {'id': owner_id, 'email': 'owner@example.test',
+                     'role': 'owner'}
+            project_store = SourceProjects(engine)
+            project = project_store.create(owner, label='Owned source',
+                relative_path='project',
+                authorization_reference='Owner-controlled test source')
+            worker = SourceSecurityJobs(engine, research)
+            job_id = worker.enqueue(owner, project['id'])
+
+            def revoke_during_scan(*args, authorization_check=None, **kwargs):
+                self.assertTrue(authorization_check())
+                project_store.revoke(owner, project['id'])
+                self.assertFalse(authorization_check())
+                raise PermissionError('revoked')
+
+            with patch('chosenbbh.source_security_jobs.scan',
+                       side_effect=revoke_during_scan):
+                self.assertTrue(worker.run_once())
+            with engine.connect() as conn:
+                row = conn.execute(select(source_security_jobs.c.state,
+                    source_security_jobs.c.result,
+                    source_security_jobs.c.error_code).where(
+                    source_security_jobs.c.id == job_id)).one()
+                proof = conn.execute(select(
+                    source_security_recheck_jobs.c.scan_job_id).where(
+                    source_security_recheck_jobs.c.scan_job_id == job_id)).first()
+            self.assertEqual(tuple(row),
+                             ('cancelled', None, 'authorization_missing'))
+            self.assertIsNone(proof)
+            engine.dispose()
+
+    def test_emergency_stop_cancels_running_source_recheck(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            research = root / 'research'
+            research.mkdir()
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            owner_id = accounts.bootstrap_owner(
+                'owner@example.test', 'controlled-owner-password')
+            owner = {'id': owner_id, 'email': 'owner@example.test',
+                     'role': 'owner'}
+            project = SourceProjects(engine).create(owner,
+                label='Owned source', relative_path='project',
+                authorization_reference='Owner-controlled test source')
+            job_id = '00000000-0000-0000-0000-000000000099'
+            with engine.begin() as conn:
+                conn.execute(insert(source_security_jobs).values(
+                    id=job_id, owner_id=owner_id, project_id=project['id'],
+                    state='succeeded', attempts=1, created_at=1,
+                    started_at=1, finished_at=2, result={'saved': True}))
+                conn.execute(insert(source_security_recheck_jobs).values(
+                    scan_job_id=job_id, state='queued', attempts=0,
+                    created_at=3))
+            worker = SourceSecurityRecheckJobs(engine, research)
+
+            def stop_during_recheck(*args, authorization_check=None, **kwargs):
+                self.assertTrue(authorization_check())
+                ResearchQueue(engine).emergency_stop(owner, True)
+                self.assertFalse(authorization_check())
+                raise PermissionError('stopped')
+
+            with patch('chosenbbh.source_security_recheck_jobs.recheck',
+                       side_effect=stop_during_recheck):
+                self.assertTrue(worker.run_once())
+            with engine.connect() as conn:
+                row = conn.execute(select(
+                    source_security_recheck_jobs.c.state,
+                    source_security_recheck_jobs.c.result,
+                    source_security_recheck_jobs.c.error_code).where(
+                    source_security_recheck_jobs.c.scan_job_id == job_id)).one()
+            self.assertEqual(tuple(row),
+                             ('cancelled', None, 'emergency_stop'))
             engine.dispose()
 
     def test_owned_web_request_deadline_includes_response_headers(self):

@@ -9,7 +9,7 @@ import secrets
 import time
 import uuid
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import exists, insert, select, update
 
 from .accounts import AccessDenied
 from .database import (source_projects as projects,
@@ -145,21 +145,61 @@ class SourceSecurityJobs:
                 error_code=None)).rowcount
             if changed != 1:
                 return False
+
+        def still_authorized():
+            with self.engine.connect() as check:
+                return (check.execute(select(jobs.c.id).join(
+                    projects, projects.c.id == jobs.c.project_id).where(
+                    jobs.c.id == identifier, jobs.c.state == "running",
+                    jobs.c.lease_token == token,
+                    jobs.c.lease_until > int(time.time()),
+                    projects.c.active.is_(True),
+                    exists(select(system_controls.c.id).where(
+                        system_controls.c.id == "global",
+                        system_controls.c.emergency_stopped.is_(False))))
+                    ).first() is not None)
+
         try:
-            result = scan(self.research_root, row["relative_path"])
+            result = scan(self.research_root, row["relative_path"],
+                          authorization_check=still_authorized)
             if len(json.dumps(result).encode("utf-8")) > 8_000_000:
                 raise ValueError("Source result exceeds storage limit")
             state, error = "succeeded", None
+        except PermissionError:
+            result, state, error = None, "cancelled", "authorization_revoked"
         except Exception:
             result, state, error = None, "failed", "source_scan_failed"
         with self.engine.begin() as conn:
             changed = conn.execute(update(jobs).where(
                 jobs.c.id == identifier, jobs.c.state == "running",
                 jobs.c.lease_token == token,
-                jobs.c.lease_until > int(time.time())).values(
+                jobs.c.lease_until > int(time.time()),
+                exists(select(projects.c.id).where(
+                    projects.c.id == jobs.c.project_id,
+                    projects.c.active.is_(True))),
+                exists(select(system_controls.c.id).where(
+                    system_controls.c.id == "global",
+                    system_controls.c.emergency_stopped.is_(False)))).values(
                 state=state, result=result, error_code=error,
                 finished_at=int(time.time()), lease_token=None,
                 lease_until=None)).rowcount
+            if changed != 1:
+                stopped = conn.execute(select(
+                    system_controls.c.emergency_stopped).where(
+                    system_controls.c.id == "global")).scalar_one_or_none()
+                active = conn.execute(select(projects.c.id).where(
+                    projects.c.id == row["project_id"],
+                    projects.c.active.is_(True))).first()
+                cancellation_error = ("emergency_stop" if stopped is not False
+                    else "authorization_missing" if active is None
+                    else "lease_expired")
+                conn.execute(update(jobs).where(
+                    jobs.c.id == identifier, jobs.c.state == "running",
+                    jobs.c.lease_token == token).values(
+                    state="cancelled", result=None,
+                    error_code=cancellation_error,
+                    finished_at=int(time.time()), lease_token=None,
+                    lease_until=None))
             if (changed == 1 and state == "succeeded"
                     and not conn.execute(select(rechecks.c.scan_job_id).where(
                         rechecks.c.scan_job_id == identifier)).first()):

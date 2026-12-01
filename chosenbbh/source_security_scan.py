@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 
 MAX_FILES = 20_000
@@ -58,6 +59,11 @@ _PLACEHOLDERS = frozenset({
 
 class SourceSecurityFailed(RuntimeError):
     pass
+
+
+def _require_authorized(authorization_check) -> None:
+    if authorization_check is not None and not authorization_check():
+        raise PermissionError("Source project authorization was revoked or the run ended")
 
 
 def normalize_relative_path(value: str) -> str:
@@ -123,12 +129,13 @@ def _read_regular(directory: int, name: str, before: os.stat_result) -> bytes:
         raise SourceSecurityFailed("Source file became unavailable") from error
 
 
-def _capture(project: int) -> tuple[dict[str, bytes], dict]:
+def _capture(project: int, authorization_check=None) -> tuple[dict[str, bytes], dict]:
     captured: dict[str, bytes] = {}
     skipped = {"generated_directory": 0, "unsupported_type": 0,
                "oversized_or_linked": 0, "non_utf8": 0}
     total = 0
     entries_seen = 0
+    _require_authorized(authorization_check)
 
     def walk(directory: int, prefix: tuple[str, ...]) -> None:
         nonlocal total, entries_seen
@@ -138,6 +145,8 @@ def _capture(project: int) -> tuple[dict[str, bytes], dict]:
             with os.scandir(directory) as iterator:
                 for entry in iterator:
                     entries_seen += 1
+                    if entries_seen % 128 == 0:
+                        _require_authorized(authorization_check)
                     if entries_seen > MAX_ENTRIES:
                         raise SourceSecurityFailed(
                             "Source directory entry limit exceeded")
@@ -201,6 +210,7 @@ def _capture(project: int) -> tuple[dict[str, bytes], dict]:
         captured[relative] = data
 
     walk(project, ())
+    _require_authorized(authorization_check)
     if not captured:
         raise SourceSecurityFailed("No supported source files were found")
     return captured, {"captured_files": len(captured),
@@ -235,9 +245,11 @@ def _add(findings: list[dict], item: dict) -> None:
         findings.append(item)
 
 
-def _fixed_checks(captured: dict[str, bytes]) -> list[dict]:
+def _fixed_checks(captured: dict[str, bytes], authorization_check=None) -> list[dict]:
     findings: list[dict] = []
-    for path, data in sorted(captured.items()):
+    for index, (path, data) in enumerate(sorted(captured.items())):
+        if index % 128 == 0:
+            _require_authorized(authorization_check)
         text = data.decode("utf-8")
         lines = text.splitlines()
         lower_name = path.split("/")[-1].lower()
@@ -353,36 +365,55 @@ def _fixed_checks(captured: dict[str, bytes]) -> list[dict]:
     return findings
 
 
-def _run_bandit(workspace: Path) -> tuple[int, bytes]:
+def _run_bandit(workspace: Path, authorization_check=None) -> tuple[int, bytes]:
     """Run Bandit with output on bounded container storage, never in RAM pipes."""
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             [sys.executable, "-I", "-m", "bandit", "-r", ".", "-f", "json", "-q"],
             cwd=workspace, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                                 "PYTHONDONTWRITEBYTECODE": "1"},
             stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-            timeout=120, check=False)
+            start_new_session=True)
+        deadline = time.monotonic() + 120
+        try:
+            while process.poll() is None:
+                _require_authorized(authorization_check)
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(process.args, 120)
+                time.sleep(0.1)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
         stdout_size = stdout.tell()
         stderr_size = stderr.tell()
         if stdout_size > MAX_BANDIT_OUTPUT or stderr_size > MAX_BANDIT_OUTPUT:
             raise SourceSecurityFailed("Bandit output exceeded its storage limit")
         stdout.seek(0)
-        return completed.returncode, stdout.read(MAX_BANDIT_OUTPUT + 1)
+        return process.returncode, stdout.read(MAX_BANDIT_OUTPUT + 1)
 
 
-def _bandit(captured: dict[str, bytes]) -> tuple[list[dict], dict]:
+def _bandit(captured: dict[str, bytes], authorization_check=None) -> tuple[list[dict], dict]:
     python_files = {name: data for name, data in captured.items()
                     if name.endswith(".py")}
     if not python_files:
         return [], {"status": "not_applicable", "files": 0}
     with tempfile.TemporaryDirectory(prefix="chosenbbh-source-") as directory:
         workspace = Path(directory)
-        for name, data in python_files.items():
+        for index, (name, data) in enumerate(python_files.items()):
+            if index % 128 == 0:
+                _require_authorized(authorization_check)
             destination = workspace / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(data)
         try:
-            returncode, output = _run_bandit(workspace)
+            returncode, output = _run_bandit(workspace, authorization_check)
+        except PermissionError:
+            raise
         except (OSError, subprocess.TimeoutExpired, SourceSecurityFailed):
             return [], {"status": "failed", "files": len(python_files)}
         if returncode not in {0, 1} or len(output) > MAX_BANDIT_OUTPUT:
@@ -426,15 +457,16 @@ def _bandit(captured: dict[str, bytes]) -> tuple[list[dict], dict]:
                           "findings": len(findings)}
 
 
-def scan(research_root: Path, relative_path: str) -> dict:
+def scan(research_root: Path, relative_path: str, authorization_check=None) -> dict:
+    _require_authorized(authorization_check)
     project = _open_project(research_root, relative_path)
     try:
-        captured, coverage = _capture(project)
+        captured, coverage = _capture(project, authorization_check)
     finally:
         os.close(project)
     manifest = _manifest_sha256(captured)
-    findings = _fixed_checks(captured)
-    bandit_findings, bandit = _bandit(captured)
+    findings = _fixed_checks(captured, authorization_check)
+    bandit_findings, bandit = _bandit(captured, authorization_check)
     for item in bandit_findings:
         _add(findings, item)
     findings.sort(key=lambda item: (item["category"], item["path"],
@@ -442,6 +474,7 @@ def scan(research_root: Path, relative_path: str) -> dict:
     categories = {name: sum(1 for item in findings if item["category"] == name)
                   for name in ("source", "dependency", "secret", "configuration",
                                "cloud", "container")}
+    _require_authorized(authorization_check)
     return {
         "profile": "offline_source_security_v1",
         "source_manifest_sha256": manifest,

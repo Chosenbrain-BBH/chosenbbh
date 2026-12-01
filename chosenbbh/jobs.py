@@ -19,6 +19,8 @@ from .research import RepositoryGrant
 from .persistence import save_investigation
 from .database import repository_dependency_approvals, repository_authorizations, repository_language_approvals
 from .database import configuration_jobs, source_analysis_jobs, source_model_jobs, scanner_jobs
+from .database import (source_security_jobs,
+    source_security_recheck_jobs)
 from .dependency_manifests import validate_paths
 
 
@@ -548,6 +550,20 @@ class ResearchQueue:
             conn.execute(update(system_controls).where(
                 system_controls.c.id == "global").values(
                     emergency_stopped=remaining is not None))
+            if stopped:
+                now = int(time.time())
+                conn.execute(update(source_security_recheck_jobs).where(
+                    source_security_recheck_jobs.c.state.in_(
+                        ("queued", "running"))).values(
+                    state="cancelled", result=None,
+                    error_code="emergency_stop", finished_at=now,
+                    lease_token=None, lease_until=None))
+                conn.execute(update(source_security_jobs).where(
+                    source_security_jobs.c.state.in_(
+                        ("queued", "running"))).values(
+                    state="cancelled", result=None,
+                    error_code="emergency_stop", finished_at=now,
+                    lease_token=None, lease_until=None))
             if not stopped and remaining is None:
                 for table in self.all_job_tables:
                     conn.execute(update(table).where(table.c.state == "paused",

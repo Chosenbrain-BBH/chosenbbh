@@ -9,7 +9,9 @@ from sqlalchemy import insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .accounts import AccessDenied
-from .database import source_projects as projects, users
+from .database import (source_projects as projects,
+    source_security_jobs as jobs,
+    source_security_recheck_jobs as rechecks, users)
 from .source_security_scan import normalize_relative_path
 from .team_notifications import record as notify_team
 from .teams import team_owner_id
@@ -75,15 +77,30 @@ class SourceProjects:
     def revoke(self, actor: dict, identifier: str) -> None:
         with self.engine.begin() as conn:
             self._owner(conn, actor)
+            now = int(time.time())
             changed = conn.execute(update(projects).where(
                 projects.c.id == identifier,
                 projects.c.owner_id == actor["id"],
                 projects.c.active.is_(True)).values(
-                active=False, revoked_at=int(time.time()))).rowcount
+                active=False, revoked_at=now)).rowcount
             if changed == 1:
+                project_jobs = select(jobs.c.id).where(
+                    jobs.c.project_id == identifier)
+                conn.execute(update(rechecks).where(
+                    rechecks.c.scan_job_id.in_(project_jobs),
+                    rechecks.c.state.in_(("queued", "running"))).values(
+                    state="cancelled", result=None,
+                    error_code="authorization_missing", finished_at=now,
+                    lease_token=None, lease_until=None))
+                conn.execute(update(jobs).where(
+                    jobs.c.project_id == identifier,
+                    jobs.c.state.in_(("queued", "running"))).values(
+                    state="cancelled", result=None,
+                    error_code="authorization_missing", finished_at=now,
+                    lease_token=None, lease_until=None))
                 notify_team(conn, actor["id"], kind="source_project_revoked",
                     title="Source project access revoked",
-                    body="No new source checks can start for this project.",
+                    body="Running and queued source checks were cancelled.",
                     reference=identifier)
         if changed != 1:
             raise AccessDenied("Active source project unavailable")
