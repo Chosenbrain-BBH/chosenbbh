@@ -21,6 +21,7 @@ import tempfile
 
 
 MAX_FILES = 20_000
+MAX_ENTRIES = 100_000
 MAX_FILE_BYTES = 2_000_000
 MAX_TOTAL_BYTES = 512_000_000
 MAX_FINDINGS = 2_000
@@ -127,69 +128,77 @@ def _capture(project: int) -> tuple[dict[str, bytes], dict]:
     skipped = {"generated_directory": 0, "unsupported_type": 0,
                "oversized_or_linked": 0, "non_utf8": 0}
     total = 0
+    entries_seen = 0
 
     def walk(directory: int, prefix: tuple[str, ...]) -> None:
-        nonlocal total
+        nonlocal total, entries_seen
         if len(prefix) > 30:
             raise SourceSecurityFailed("Source directory depth exceeded")
         try:
             with os.scandir(directory) as iterator:
-                entries = sorted(iterator, key=lambda entry: entry.name)
+                for entry in iterator:
+                    entries_seen += 1
+                    if entries_seen > MAX_ENTRIES:
+                        raise SourceSecurityFailed(
+                            "Source directory entry limit exceeded")
+                    capture_entry(directory, prefix, entry)
         except OSError as error:
             raise SourceSecurityFailed("Source directory changed during capture") from error
-        for entry in entries:
-            name = entry.name
-            if not name or name in {".", ".."} or "\x00" in name or len(name) > 240:
-                raise SourceSecurityFailed("Unsafe source path encountered")
-            relative = "/".join((*prefix, name))
-            if len(relative) > 1000:
-                raise SourceSecurityFailed("Source path length exceeded")
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except OSError as error:
-                raise SourceSecurityFailed("Source entry changed during capture") from error
-            if stat.S_ISDIR(info.st_mode):
-                if name in EXCLUDED_DIRECTORIES:
-                    skipped["generated_directory"] += 1
-                else:
-                    try:
-                        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY
-                            | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
-                        opened = os.fstat(child)
-                        if ((opened.st_dev, opened.st_ino, opened.st_mode)
-                                != (info.st_dev, info.st_ino, info.st_mode)):
-                            raise SourceSecurityFailed(
-                                "Source directory changed during capture")
-                        walk(child, (*prefix, name))
-                    except OSError as error:
+
+    def capture_entry(directory: int, prefix: tuple[str, ...], entry) -> None:
+        nonlocal total
+        name = entry.name
+        if not name or name in {".", ".."} or "\x00" in name or len(name) > 240:
+            raise SourceSecurityFailed("Unsafe source path encountered")
+        relative = "/".join((*prefix, name))
+        if len(relative) > 1000:
+            raise SourceSecurityFailed("Source path length exceeded")
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError as error:
+            raise SourceSecurityFailed("Source entry changed during capture") from error
+        if stat.S_ISDIR(info.st_mode):
+            if name in EXCLUDED_DIRECTORIES:
+                skipped["generated_directory"] += 1
+            else:
+                try:
+                    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY
+                        | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+                    opened = os.fstat(child)
+                    if ((opened.st_dev, opened.st_ino, opened.st_mode)
+                            != (info.st_dev, info.st_ino, info.st_mode)):
                         raise SourceSecurityFailed(
-                            "Source directory changed during capture") from error
-                    finally:
-                        if 'child' in locals():
-                            os.close(child)
-                            del child
-                continue
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                skipped["oversized_or_linked"] += 1
-                continue
-            suffix = Path(name).suffix.lower()
-            if not (suffix in TEXT_SUFFIXES or name in TEXT_NAMES
-                    or name.startswith(".env")):
-                skipped["unsupported_type"] += 1
-                continue
-            if info.st_size > MAX_FILE_BYTES:
-                skipped["oversized_or_linked"] += 1
-                continue
-            data = _read_regular(directory, name, info)
-            total += len(data)
-            if total > MAX_TOTAL_BYTES or len(captured) >= MAX_FILES:
-                raise SourceSecurityFailed("Source capture resource limit exceeded")
-            try:
-                data.decode("utf-8")
-            except UnicodeError:
-                skipped["non_utf8"] += 1
-                continue
-            captured[relative] = data
+                            "Source directory changed during capture")
+                    walk(child, (*prefix, name))
+                except OSError as error:
+                    raise SourceSecurityFailed(
+                        "Source directory changed during capture") from error
+                finally:
+                    if 'child' in locals():
+                        os.close(child)
+                        del child
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            skipped["oversized_or_linked"] += 1
+            return
+        suffix = Path(name).suffix.lower()
+        if not (suffix in TEXT_SUFFIXES or name in TEXT_NAMES
+                or name.startswith(".env")):
+            skipped["unsupported_type"] += 1
+            return
+        if info.st_size > MAX_FILE_BYTES:
+            skipped["oversized_or_linked"] += 1
+            return
+        data = _read_regular(directory, name, info)
+        total += len(data)
+        if total > MAX_TOTAL_BYTES or len(captured) >= MAX_FILES:
+            raise SourceSecurityFailed("Source capture resource limit exceeded")
+        try:
+            data.decode("utf-8")
+        except UnicodeError:
+            skipped["non_utf8"] += 1
+            return
+        captured[relative] = data
 
     walk(project, ())
     if not captured:

@@ -40,6 +40,7 @@ from .semgrep_runtime import (
 PROFILE = "fixed_semgrep_ce_multilang_v1"
 VERSION = "1.181.0"
 MAX_FILES = 100
+MAX_ENTRIES = 2_000
 MAX_FILE_BYTES = 5_000_000
 MAX_SUPPORTED_FILE_BYTES = 200_000
 MAX_SOURCE_BYTES = 2_000_000
@@ -254,55 +255,61 @@ def _capture(root: Path, cancellation_check) -> dict[str, bytes]:
     captured: dict[str, bytes] = {}
     total = 0
     supported_total = 0
+    entries_seen = 0
 
     def walk(directory: Path, prefix: tuple[str, ...]) -> None:
-        nonlocal total, supported_total
+        nonlocal total, supported_total, entries_seen
         if len(prefix) > 12:
             raise GeneralSemgrepFailed("Local source directory depth exceeded")
         try:
-            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+            entries = os.scandir(directory)
         except OSError as exc:
             raise GeneralSemgrepFailed("Local source directory unavailable") from exc
-        for entry in entries:
-            if cancellation_check is not None:
-                cancellation_check()
-            if not _valid_name(entry.name):
-                raise GeneralSemgrepFailed("Unsafe local source path")
-            parts = (*prefix, entry.name)
-            relative = "/".join(parts)
-            if len(relative) > 240:
-                raise GeneralSemgrepFailed("Local source path length exceeded")
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except OSError as exc:
-                raise GeneralSemgrepFailed("Local source entry unavailable") from exc
-            if stat.S_ISLNK(info.st_mode):
-                raise GeneralSemgrepFailed("Local source symlink denied")
-            if stat.S_ISDIR(info.st_mode):
-                if entry.name not in _EXCLUDED_DIRECTORIES:
-                    walk(Path(entry.path), parts)
-                continue
-            if not stat.S_ISREG(info.st_mode):
-                raise GeneralSemgrepFailed("Special local source entry denied")
-            language = _SUFFIX_LANGUAGE.get(Path(relative).suffix.lower(), "unknown")
-            supported = language in _RULE_IDS
-            if (len(captured) >= MAX_FILES or info.st_size > MAX_FILE_BYTES
-                    or (supported and info.st_size > MAX_SUPPORTED_FILE_BYTES)):
-                raise GeneralSemgrepFailed("Local source file limit exceeded")
-            if (total + info.st_size > MAX_CAPTURE_BYTES
-                    or (supported and supported_total + info.st_size > MAX_SOURCE_BYTES)):
-                raise GeneralSemgrepFailed("Local source byte limit exceeded")
-            path = Path(entry.path)
-            try:
-                if path.resolve(strict=True) != path:
-                    raise GeneralSemgrepFailed("Local source path alias denied")
-            except OSError as exc:
-                raise GeneralSemgrepFailed("Local source path unavailable") from exc
-            data = _read_exact(path, MAX_FILE_BYTES)
-            captured[relative] = data
-            total += len(data)
-            if supported:
-                supported_total += len(data)
+        with entries:
+            for entry in entries:
+                entries_seen += 1
+                if entries_seen > MAX_ENTRIES:
+                    raise GeneralSemgrepFailed(
+                        "Local source directory entry limit exceeded")
+                if cancellation_check is not None:
+                    cancellation_check()
+                if not _valid_name(entry.name):
+                    raise GeneralSemgrepFailed("Unsafe local source path")
+                parts = (*prefix, entry.name)
+                relative = "/".join(parts)
+                if len(relative) > 240:
+                    raise GeneralSemgrepFailed("Local source path length exceeded")
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError as exc:
+                    raise GeneralSemgrepFailed("Local source entry unavailable") from exc
+                if stat.S_ISLNK(info.st_mode):
+                    raise GeneralSemgrepFailed("Local source symlink denied")
+                if stat.S_ISDIR(info.st_mode):
+                    if entry.name not in _EXCLUDED_DIRECTORIES:
+                        walk(Path(entry.path), parts)
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    raise GeneralSemgrepFailed("Special local source entry denied")
+                language = _SUFFIX_LANGUAGE.get(Path(relative).suffix.lower(), "unknown")
+                supported = language in _RULE_IDS
+                if (len(captured) >= MAX_FILES or info.st_size > MAX_FILE_BYTES
+                        or (supported and info.st_size > MAX_SUPPORTED_FILE_BYTES)):
+                    raise GeneralSemgrepFailed("Local source file limit exceeded")
+                if (total + info.st_size > MAX_CAPTURE_BYTES
+                        or (supported and supported_total + info.st_size > MAX_SOURCE_BYTES)):
+                    raise GeneralSemgrepFailed("Local source byte limit exceeded")
+                path = Path(entry.path)
+                try:
+                    if path.resolve(strict=True) != path:
+                        raise GeneralSemgrepFailed("Local source path alias denied")
+                except OSError as exc:
+                    raise GeneralSemgrepFailed("Local source path unavailable") from exc
+                data = _read_exact(path, MAX_FILE_BYTES)
+                captured[relative] = data
+                total += len(data)
+                if supported:
+                    supported_total += len(data)
 
     walk(root, ())
     if not captured:

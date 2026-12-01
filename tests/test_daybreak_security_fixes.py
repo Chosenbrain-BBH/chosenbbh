@@ -126,6 +126,22 @@ class DaybreakSecurityFixTests(unittest.TestCase):
             self.assertEqual(matches.call_count, 20)
             engine.dispose()
 
+    def test_remote_failures_cannot_lock_owner_out_from_another_source(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            owner_id = accounts.bootstrap_owner(
+                "owner@example.test", "controlled-owner-password")
+            for _ in range(5):
+                with self.assertRaises(AccessDenied):
+                    accounts.login("owner@example.test", "wrong-password-value",
+                                   source="198.51.100.7")
+            token = accounts.login("owner@example.test",
+                                   "controlled-owner-password",
+                                   source="203.0.113.9")
+            self.assertEqual(accounts.authenticate(token)["id"], owner_id)
+            engine.dispose()
+
     def test_bandit_diagnostics_never_persist_source_literals(self):
         secret = "literal-password-from-source"
         output = json.dumps({"results": [{
@@ -244,6 +260,26 @@ class DaybreakSecurityFixTests(unittest.TestCase):
         self.assertIn('tempfile.TemporaryFile()', scanner)
         self.assertNotIn('stdout=subprocess.PIPE', scanner)
         self.assertGreaterEqual(compose.count('mem_limit: 1g'), 2)
+
+    def test_source_capture_bounds_entries_before_materializing_them(self):
+        from chosenbbh.source_security_scan import _capture as source_capture
+        from chosenbbh.tool_adapters.general_semgrep_runtime import (
+            _capture as semgrep_capture, GeneralSemgrepFailed)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index in range(3):
+                (root / f"file{index}.py").write_text("print('bounded')\n")
+            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with patch("chosenbbh.source_security_scan.MAX_ENTRIES", 2):
+                    with self.assertRaises(SourceSecurityFailed):
+                        source_capture(descriptor)
+            finally:
+                os.close(descriptor)
+            with patch(
+                    "chosenbbh.tool_adapters.general_semgrep_runtime.MAX_ENTRIES", 2):
+                with self.assertRaises(GeneralSemgrepFailed):
+                    semgrep_capture(root, None)
 
     def test_directory_swap_cannot_escape_authorized_source_root(self):
         with TemporaryDirectory() as directory:
