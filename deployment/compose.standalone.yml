@@ -1,0 +1,173 @@
+name: chosenbbh
+
+x-app: &app
+  build:
+    context: ..
+    dockerfile: deployment/Dockerfile
+    args:
+      BASE_IMAGE: ${CHOSENBBH_BASE_IMAGE:?Set the pinned Python base image}
+  image: chosenbbh-local
+  env_file:
+    - path: ${CHOSENBBH_PRIVATE_ENV_FILE:?Set the private application environment file}
+      required: true
+      format: raw
+  entrypoint: ["python", "-m", "chosenbbh.standalone_entrypoint"]
+  read_only: true
+  user: "10001:10001"
+  init: true
+  cap_drop: ["ALL"]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:size=64m,mode=1777"]
+  pids_limit: 128
+  restart: unless-stopped
+  networks: [core]
+  secrets: [postgres_password]
+  depends_on:
+    database:
+      condition: service_healthy
+
+services:
+  database:
+    image: ${CHOSENBBH_POSTGRES_IMAGE:?Set the pinned PostgreSQL image}
+    environment:
+      POSTGRES_DB: chosenbbh
+      POSTGRES_USER: chosenbbh
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password]
+    volumes:
+      - database_data:/var/lib/postgresql/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /run/postgresql:size=16m,mode=3775
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    restart: unless-stopped
+    networks: [core]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chosenbbh -d chosenbbh"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  bootstrap:
+    <<: *app
+    profiles: ["setup"]
+    restart: "no"
+    user: "10001:10001"
+    environment:
+      CHOSENBBH_ENV: development
+      CHOSENBBH_OWNER_EMAIL: ${CHOSENBBH_OWNER_EMAIL:?Set the first owner email}
+      CHOSENBBH_OWNER_PASSWORD_FILE: /run/secrets/owner_password
+    secrets: [postgres_password, owner_password]
+    command: ["python", "-m", "chosenbbh.standalone_bootstrap"]
+
+  api:
+    <<: *app
+    command:
+      - python
+      - -m
+      - uvicorn
+      - chosenbbh.server:create_configured_app
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - "*"
+    expose: ["8000"]
+    networks: [core, edge]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket;s=socket.create_connection(('127.0.0.1',8000),3);s.close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  research-worker:
+    <<: *app
+    command: ["python", "-m", "chosenbbh.worker"]
+    volumes:
+      - type: bind
+        source: ${CHOSENBBH_RESEARCH_ROOT:?Set the authorized source directory}
+        target: /research
+        read_only: true
+
+  owned-web-probe-worker:
+    <<: *app
+    command: ["python", "-m", "chosenbbh.owned_web_probe_worker"]
+    networks: [core, scanner-egress]
+
+  owned-web-recheck-worker:
+    <<: *app
+    command: ["python", "-m", "chosenbbh.owned_web_recheck_worker"]
+    networks: [core, scanner-egress]
+
+  source-security-worker:
+    <<: *app
+    command: ["python", "-m", "chosenbbh.source_security_worker"]
+    networks: [core]
+    volumes:
+      - type: bind
+        source: ${CHOSENBBH_RESEARCH_ROOT:?Set the authorized source directory}
+        target: /research
+        read_only: true
+
+  source-security-recheck-worker:
+    <<: *app
+    command: ["python", "-m", "chosenbbh.source_security_recheck_worker"]
+    networks: [core]
+    volumes:
+      - type: bind
+        source: ${CHOSENBBH_RESEARCH_ROOT:?Set the authorized source directory}
+        target: /research
+        read_only: true
+
+  scheduler:
+    <<: *app
+    command: ["python", "-m", "chosenbbh.scheduler"]
+    pids_limit: 64
+
+  caddy:
+    image: ${CHOSENBBH_CADDY_IMAGE:?Set the pinned Caddy image}
+    environment:
+      CHOSENBBH_DOMAIN: ${CHOSENBBH_DOMAIN:?Set the public domain}
+    ports:
+      - "${CHOSENBBH_HTTP_PORT:-80}:80"
+      - "${CHOSENBBH_HTTPS_PORT:-443}:443"
+      - "${CHOSENBBH_HTTPS_PORT:-443}:443/udp"
+    volumes:
+      - ./Caddyfile.standalone:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    read_only: true
+    tmpfs: ["/tmp:size=32m,mode=1777"]
+    cap_drop: ["ALL"]
+    cap_add: ["NET_BIND_SERVICE"]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    restart: unless-stopped
+    networks: [edge]
+    depends_on:
+      api:
+        condition: service_healthy
+
+networks:
+  core:
+    internal: true
+  edge: {}
+  scanner-egress: {}
+
+volumes:
+  database_data: {}
+  caddy_data: {}
+  caddy_config: {}
+
+secrets:
+  postgres_password:
+    file: ${CHOSENBBH_POSTGRES_PASSWORD_FILE:?Set the database password file}
+  owner_password:
+    file: ${CHOSENBBH_OWNER_PASSWORD_FILE:-/dev/null}

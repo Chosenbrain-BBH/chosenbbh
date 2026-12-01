@@ -1,0 +1,3 @@
+-r requirements.txt
+-r requirements-go-research.txt
+pytest==8.4.2

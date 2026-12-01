@@ -1,0 +1,134 @@
+"""Invitation-derived team membership and least-privilege workspace views."""
+
+from __future__ import annotations
+
+import time
+
+from sqlalchemy import func, select
+
+from .accounts import AccessDenied
+from .activity import snapshot as activity_snapshot
+from .database import (invitation_revocations, invitations,
+    owned_web_probe_jobs as jobs, owned_web_recheck_jobs as rechecks, users)
+from .database import (source_security_jobs as source_jobs,
+    source_security_recheck_jobs as source_rechecks)
+
+
+def team_owner_id(conn, actor: dict) -> str:
+    if (not isinstance(actor, dict) or type(actor.get("id")) is not str
+            or actor.get("role") not in {"owner", "researcher", "reviewer"}):
+        raise AccessDenied("Active team account required")
+    account = conn.execute(select(users).where(
+        users.c.id == actor["id"], users.c.role == actor["role"],
+        users.c.active.is_(True))).mappings().first()
+    if account is None:
+        raise AccessDenied("Active team account required")
+    if account["role"] == "owner":
+        return account["id"]
+    owners = users.alias("team_owners")
+    matches = conn.execute(select(invitations.c.created_by).join(
+        owners, owners.c.id == invitations.c.created_by).where(
+        invitations.c.email == account["email"],
+        invitations.c.role == account["role"],
+        invitations.c.consumed.is_(True),
+        owners.c.role == "owner", owners.c.active.is_(True))
+        .order_by(invitations.c.expires_at.desc()).limit(2)).scalars().all()
+    if len(matches) != 1:
+        raise AccessDenied("Active team membership unavailable")
+    return matches[0]
+
+
+def require_team_owner(conn, actor: dict) -> str:
+    owner = team_owner_id(conn, actor)
+    if actor.get("role") != "owner" or actor.get("id") != owner:
+        raise AccessDenied("Team owner required")
+    return owner
+
+
+class Teams:
+    def __init__(self, engine):
+        self.engine = engine
+
+    def summary(self, actor: dict) -> dict:
+        now = int(time.time())
+        with self.engine.connect() as conn:
+            owner_id = team_owner_id(conn, actor)
+            owner = conn.execute(select(users.c.id, users.c.email,
+                users.c.role, users.c.active).where(
+                users.c.id == owner_id)).mappings().one()
+            invite_rows = conn.execute(select(invitations,
+                invitation_revocations.c.revoked_at).outerjoin(
+                invitation_revocations,
+                invitations.c.digest == invitation_revocations.c.digest).where(
+                invitations.c.created_by == owner_id)
+                .order_by(invitations.c.expires_at.desc(), invitations.c.digest)
+                .limit(200)).mappings().all()
+            accounts = {row["email"]: dict(row) for row in conn.execute(
+                select(users.c.id, users.c.email, users.c.role, users.c.active).where(
+                    users.c.email.in_([row["email"] for row in invite_rows])
+                )).mappings()} if invite_rows else {}
+        members = [dict(owner, membership="owner")]
+        invitations_view = []
+        for row in invite_rows:
+            account = accounts.get(row["email"])
+            accepted = (row["consumed"] and account is not None
+                        and account["role"] == row["role"])
+            status = ("accepted" if accepted else "revoked"
+                      if row["revoked_at"] is not None else "expired"
+                      if row["expires_at"] <= now else "pending")
+            if accepted and not any(item["id"] == account["id"] for item in members):
+                members.append(dict(account, membership=row["role"]))
+            if actor["id"] == owner_id:
+                invitations_view.append({
+                    "id": row["digest"], "email": row["email"],
+                    "role": row["role"], "expires_at": row["expires_at"],
+                    "status": status, "revoked_at": row["revoked_at"],
+                })
+        return {"owner_id": owner_id, "can_manage": actor["id"] == owner_id,
+                "members": members, "invitations": invitations_view}
+
+    def workspace(self, actor: dict) -> dict:
+        with self.engine.connect() as conn:
+            owner_id = team_owner_id(conn, actor)
+            scan_counts = {state: count for state, count in conn.execute(
+                select(jobs.c.state, func.count()).where(
+                    jobs.c.owner_id == owner_id).group_by(jobs.c.state))}
+            proof_counts = {state: count for state, count in conn.execute(
+                select(rechecks.c.state, func.count()).select_from(
+                    rechecks.join(jobs, rechecks.c.scan_job_id == jobs.c.id)).where(
+                    jobs.c.owner_id == owner_id).group_by(rechecks.c.state))}
+            source_counts = {state: count for state, count in conn.execute(
+                select(source_jobs.c.state, func.count()).where(
+                    source_jobs.c.owner_id == owner_id).group_by(
+                    source_jobs.c.state))}
+            source_proof_counts = {state: count for state, count in conn.execute(
+                select(source_rechecks.c.state, func.count()).select_from(
+                    source_rechecks.join(source_jobs,
+                        source_rechecks.c.scan_job_id == source_jobs.c.id)).where(
+                    source_jobs.c.owner_id == owner_id).group_by(
+                    source_rechecks.c.state))}
+            latest = conn.execute(select(jobs).where(
+                jobs.c.owner_id == owner_id).order_by(
+                jobs.c.created_at.desc(), jobs.c.id.desc()).limit(1)
+            ).mappings().first()
+            activity = activity_snapshot(conn, int(time.time()))
+        findings = 0
+        if latest and isinstance(latest["result"], dict):
+            values = latest["result"].get("findings")
+            findings = len(values) if isinstance(values, list) else 0
+        latest_view = ({"id": latest["id"], "state": latest["state"],
+                        "created_at": latest["created_at"],
+                        "finished_at": latest["finished_at"], "tools": []}
+                       if latest else None)
+        return {"active_investigations": scan_counts.get("running", 0),
+                "suspected_findings": findings,
+                "owned_web_probe": {"jobs": scan_counts, "rechecks": proof_counts,
+                    "latest": latest_view,
+                    "worker": activity["processes"]["owned_web_probe_worker"],
+                    "recheck_worker": activity["processes"]["owned_web_recheck_worker"]},
+                "source_security": {"jobs": source_counts,
+                    "rechecks": source_proof_counts,
+                    "worker": activity["processes"]["source_security_worker"],
+                    "recheck_worker": activity["processes"]["source_security_recheck_worker"]},
+                "health": {"process_activity": activity},
+                "scope": "invitation_bound_team_owned_web_workspace"}

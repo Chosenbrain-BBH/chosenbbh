@@ -1,0 +1,4 @@
+# Supported backend, fixed local source analyzer, and reviewed Go parser.
+# Historical legacy dependencies are documented in docs/legacy-dependencies.json.
+-r requirements-backend.txt
+-r requirements-go-research.txt

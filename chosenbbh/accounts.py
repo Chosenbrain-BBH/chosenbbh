@@ -1,0 +1,240 @@
+"""Invitation-only credentials and opaque, revocable, expiring sessions."""
+import hashlib
+import hmac
+import secrets
+import time
+import uuid
+
+from sqlalchemy import select, insert, update, delete
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+
+from .database import users, invitations, invitation_revocations, sessions, audit_events, login_limits, mfa_sessions
+
+
+class AccessDenied(ValueError):
+    pass
+
+
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def normalize_email(value):
+    value = value.strip().lower()
+    if len(value) > 254 or value.count("@") != 1 or any(c.isspace() for c in value):
+        raise ValueError("Invalid account email")
+    local, domain = value.split("@")
+    if not local or not domain or "." not in domain:
+        raise ValueError("Invalid account email")
+    return value
+
+
+def password_hash(password):
+    if not 12 <= len(password) <= 256:
+        raise ValueError("Password must contain 12 to 256 characters")
+    salt = secrets.token_hex(16)
+    value = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 600_000).hex()
+    return f"pbkdf2_sha256$600000${salt}${value}"
+
+
+def password_matches(password, encoded):
+    if len(password) > 256:
+        return False
+    _, iterations, salt, expected = encoded.split("$")
+    value = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), int(iterations)).hex()
+    return hmac.compare_digest(value, expected)
+
+
+def audit(connection, actor, event, reference):
+    connection.execute(insert(audit_events).values(id=str(uuid.uuid4()), actor_id=actor,
+        event=event, reference=reference, created_at=int(time.time())))
+
+
+def reserve_attempt(engine, identity, now):
+    key = digest(identity)
+    with engine.begin() as conn:
+        conn.execute(delete(login_limits).where(login_limits.c.key == key, login_limits.c.window_start <= now - 900))
+        dialect_insert = postgres_insert if engine.dialect.name == "postgresql" else sqlite_insert
+        conn.execute(dialect_insert(login_limits).values(key=key, attempts=0, window_start=now)
+            .on_conflict_do_nothing(index_elements=[login_limits.c.key]))
+        reserved = conn.execute(update(login_limits).where(login_limits.c.key == key,
+            login_limits.c.attempts < 5).values(attempts=login_limits.c.attempts + 1))
+        if reserved.rowcount != 1:
+            raise AccessDenied("Login unavailable; retry later")
+
+
+class Accounts:
+    def __init__(self, engine, *, mfa_key=None, require_mfa=False):
+        from .mfa import MultiFactor
+        if require_mfa and not mfa_key:
+            raise RuntimeError("MFA encryption key is required")
+        self.engine = engine
+        self.mfa = MultiFactor(engine, mfa_key)
+        self.require_mfa = require_mfa
+        self.dummy_hash = password_hash(secrets.token_urlsafe(32))
+
+    def bootstrap_owner(self, email, password):
+        """Trusted local provisioning only; intentionally unavailable through HTTP."""
+        identifier = str(uuid.uuid4())
+        with self.engine.begin() as conn:
+            conn.execute(insert(users).values(id=identifier, email=normalize_email(email),
+                password_hash=password_hash(password), role="owner", active=True))
+            audit(conn, identifier, "owner_provisioned", identifier)
+        return identifier
+
+    def invite(self, actor, email, role):
+        if actor["role"] != "owner" or role not in {"researcher", "reviewer"}:
+            raise AccessDenied("Only owners can invite researchers or reviewers")
+        token = secrets.token_urlsafe(32)
+        with self.engine.begin() as conn:
+            conn.execute(insert(invitations).values(digest=digest(token), email=normalize_email(email),
+                role=role, expires_at=int(time.time()) + 86400, consumed=False, created_by=actor["id"]))
+            audit(conn, actor["id"], "invitation_created", digest(token))
+            from .team_notifications import record as notify_team
+            notify_team(conn, actor["id"], kind="team_invitation_created",
+                title="Team invitation created",
+                body=f"{normalize_email(email)} was invited as {role}.",
+                reference=digest(token))
+        return token
+
+    def list_invitations(self, actor):
+        if actor['role'] != 'owner':
+            raise AccessDenied('Owner invitation history required')
+        now = int(time.time())
+        with self.engine.connect() as conn:
+            rows = conn.execute(select(invitations, invitation_revocations.c.revoked_at)
+                .outerjoin(invitation_revocations, invitations.c.digest == invitation_revocations.c.digest)
+                .where(invitations.c.created_by == actor['id'])
+                .order_by(invitations.c.expires_at.desc(), invitations.c.digest).limit(200)).mappings()
+            return [{'id': row['digest'], 'email': row['email'], 'role': row['role'],
+                     'expires_at': row['expires_at'], 'revoked_at': row['revoked_at'],
+                     'status': 'accepted' if row['consumed'] else 'revoked' if row['revoked_at'] is not None
+                               else 'expired' if row['expires_at'] <= now else 'pending'} for row in rows]
+
+    def revoke_invitation(self, actor, identifier):
+        if actor['role'] != 'owner':
+            raise AccessDenied('Owner invitation revocation required')
+        with self.engine.begin() as conn:
+            # Serialize against registration on the same invitation, including SQLite.
+            locked = conn.execute(update(invitations).where(invitations.c.digest == identifier,
+                invitations.c.created_by == actor['id']).values(consumed=invitations.c.consumed))
+            if locked.rowcount != 1:
+                raise AccessDenied('Invitation unavailable')
+            invitation = conn.execute(select(invitations).where(invitations.c.digest == identifier)).mappings().one()
+            previous = conn.execute(select(invitation_revocations).where(
+                invitation_revocations.c.digest == identifier)).first()
+            if previous:
+                return
+            if invitation['consumed']:
+                raise ValueError('Accepted invitation cannot be revoked; account is unchanged')
+            conn.execute(insert(invitation_revocations).values(digest=identifier,
+                revoked_by=actor['id'], revoked_at=int(time.time())))
+            audit(conn, actor['id'], 'invitation_revoked', identifier)
+
+    def register(self, token, email, password):
+        email = normalize_email(email)
+        with self.engine.connect() as conn:
+            available = conn.execute(select(invitations).where(invitations.c.digest == digest(token),
+                invitations.c.email == email, invitations.c.consumed.is_(False),
+                invitations.c.expires_at > int(time.time()),
+                ~select(invitation_revocations.c.digest).where(
+                    invitation_revocations.c.digest == invitations.c.digest).exists())).first()
+        if not available:
+            raise AccessDenied("Invitation is invalid or unavailable")
+        encoded = password_hash(password)
+        identifier = str(uuid.uuid4())
+        try:
+            with self.engine.begin() as conn:
+                # Lock before re-reading revocation after password hashing. Whichever
+                # transaction acquires this invitation first determines acceptance.
+                conn.execute(update(invitations).where(invitations.c.digest == digest(token))
+                    .values(consumed=invitations.c.consumed))
+                revoked = conn.execute(select(invitation_revocations.c.digest).where(
+                    invitation_revocations.c.digest == digest(token))).first()
+                if revoked:
+                    raise AccessDenied("Invitation is invalid or unavailable")
+                invitation = conn.execute(select(invitations).where(invitations.c.digest == digest(token))).mappings().first()
+                if not invitation or invitation["email"] != email:
+                    raise AccessDenied("Invitation is invalid or unavailable")
+                claimed = conn.execute(update(invitations).where(invitations.c.digest == digest(token),
+                    invitations.c.consumed.is_(False), invitations.c.expires_at > int(time.time())).values(consumed=True))
+                if claimed.rowcount != 1:
+                    raise AccessDenied("Invitation is invalid or unavailable")
+                conn.execute(insert(users).values(id=identifier, email=email, password_hash=encoded,
+                    role=invitation["role"], active=True))
+                audit(conn, identifier, "invitation_accepted", digest(token))
+                from .team_notifications import record as notify_team
+                notify_team(conn, invitation["created_by"], kind="team_member_joined",
+                    title="Team member joined",
+                    body=f"{email} joined as {invitation['role']}.",
+                    reference=identifier)
+        except IntegrityError as exc:
+            raise AccessDenied("Invitation is invalid or unavailable") from exc
+        return identifier
+
+    def login(self, email, password, otp=None, recovery_code=None):
+        email = normalize_email(email)
+        now = int(time.time())
+        reserve_attempt(self.engine, email, now)
+        with self.engine.connect() as conn:
+            user = conn.execute(select(users).where(users.c.email == email)).mappings().first()
+        valid = password_matches(password, user["password_hash"] if user else self.dummy_hash)
+        if not user or not valid or not user["active"]:
+            raise AccessDenied("Invalid credentials")
+        token = secrets.token_urlsafe(32)
+        with self.engine.begin() as conn:
+            if conn.execute(update(users).where(users.c.id == user["id"], users.c.active.is_(True)).values(active=True)).rowcount != 1:
+                raise AccessDenied("Invalid credentials")
+            verified = self.mfa.consume(conn, user["id"], otp, now, recovery_code=recovery_code)
+            lifetime = 600 if self.require_mfa and not verified else 3600
+            conn.execute(insert(sessions).values(digest=digest(token), user_id=user["id"],
+                expires_at=now + lifetime, revoked=False))
+            if verified:
+                conn.execute(insert(mfa_sessions).values(session_digest=digest(token), verified_at=now))
+            audit(conn, user["id"], "session_created", digest(token))
+        return token
+
+    def provision_private_device(self, owner_id, *, lifetime_seconds=7776000):
+        """Trusted operator-only device provisioning; never an anonymous HTTP grant."""
+        if type(lifetime_seconds) is not int or not 3600 <= lifetime_seconds <= 7776000:
+            raise ValueError('Device access must expire within ninety days')
+        if self.require_mfa:
+            raise AccessDenied('Device access cannot bypass the authentication policy')
+        now = int(time.time())
+        token = secrets.token_urlsafe(32)
+        with self.engine.begin() as conn:
+            if conn.execute(update(users).where(users.c.id == owner_id,
+                    users.c.role == 'owner', users.c.active.is_(True)).values(active=True)).rowcount != 1:
+                raise AccessDenied('Private device requires an active owner')
+            if self.mfa.enabled(conn, owner_id):
+                raise AccessDenied('Device access cannot bypass enrolled MFA')
+            conn.execute(insert(sessions).values(digest=digest(token), user_id=owner_id,
+                expires_at=now + lifetime_seconds, revoked=False))
+            audit(conn, owner_id, 'private_device_access_created', digest(token))
+        return {'token': token, 'expires_at': now + lifetime_seconds}
+
+    def authenticate(self, token, *, allow_enrollment=False):
+        with self.engine.connect() as conn:
+            row = conn.execute(select(users).join(sessions, users.c.id == sessions.c.user_id).where(
+                sessions.c.digest == digest(token), sessions.c.revoked.is_(False),
+                sessions.c.expires_at > int(time.time()), users.c.active.is_(True))).mappings().first()
+            if row:
+                enabled = self.mfa.enabled(conn, row["id"])
+                verified = conn.execute(select(mfa_sessions.c.session_digest).where(
+                    mfa_sessions.c.session_digest == digest(token))).first()
+                if (enabled and not verified) or (self.require_mfa and not enabled and not allow_enrollment):
+                    raise AccessDenied("MFA enrollment or verification required")
+        if not row:
+            raise AccessDenied("Session is invalid or expired")
+        return {"id": row["id"], "email": row["email"], "role": row["role"]}
+
+    def logout(self, token, actor, *, installation_id=None):
+        with self.engine.begin() as conn:
+            if installation_id is not None:
+                from .notifications import disable_installation
+                disable_installation(conn, actor['id'], installation_id)
+            conn.execute(update(sessions).where(sessions.c.digest == digest(token),
+                sessions.c.user_id == actor["id"]).values(revoked=True))
+            audit(conn, actor["id"], "session_revoked", digest(token))
