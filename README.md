@@ -43,7 +43,7 @@ published after each release together with the bootstrap SHA-256. Do not pipe a
 mutable branch directly into a shell.
 
 ```bash
-release_commit='453ef1b01748fa8b29d8b3cd9d0fac2baa66906a'
+release_commit='c627be1f2f93d9d2df761830b6cdb4e4a9688bec'
 bootstrap_sha256='e7b8710737a672bdf7df4e488bcdae8bc0d32437fccd410fc5576b47b9b7f480'
 curl -fsSLo /tmp/chosenbbh-bootstrap.sh "https://raw.githubusercontent.com/Chosenbrain-BBH/chosenbbh/${release_commit}/bootstrap.sh" && \
   printf '%s  %s\n' "$bootstrap_sha256" /tmp/chosenbbh-bootstrap.sh | sha256sum -c - && \
@@ -53,7 +53,10 @@ curl -fsSLo /tmp/chosenbbh-bootstrap.sh "https://raw.githubusercontent.com/Chose
 The installer asks for the first owner password without displaying it. It then
 checks out the selected source, generates private database credentials, builds
 the application image, initializes PostgreSQL once, and starts HTTPS, the API,
-scheduler, and isolated workers. Open:
+scheduler, and isolated workers. Production requires multi-factor
+authentication; the first password login opens a short-lived enrollment
+session so the owner can register an authenticator before receiving full
+control access. Open:
 
 ```text
 https://chosenbbh.example.com/app
