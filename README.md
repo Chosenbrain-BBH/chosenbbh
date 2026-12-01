@@ -56,7 +56,11 @@ the application image, initializes PostgreSQL once, and starts HTTPS, the API,
 scheduler, and isolated workers. Production requires multi-factor
 authentication; the first password login opens a short-lived enrollment
 session so the owner can register an authenticator before receiving full
-control access. Open:
+control access. The production image installs every direct and transitive
+Python package from a reviewed, hash-locked manifest. A new custom `--home`
+must be absent or empty; updates must use the same OS account and the existing
+installation marker. Symlinked, hard-linked, or foreign-owned private paths are
+rejected before any secret is written. Open:
 
 ```text
 https://chosenbbh.example.com/app

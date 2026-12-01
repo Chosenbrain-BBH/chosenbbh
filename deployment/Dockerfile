@@ -8,9 +8,12 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY requirements-backend.txt requirements-go-research.txt ./
-RUN python -m pip install --no-cache-dir --upgrade pip==26.2.1 \
-    && python -m pip install --no-cache-dir -r requirements-backend.txt -r requirements-go-research.txt
+# requirements-production.lock contains every direct and transitive runtime
+# dependency with reviewed artifact hashes. The human-maintained requirement
+# files are lock inputs only and are never installed in production.
+COPY requirements-production.lock ./
+RUN python -m pip install --no-cache-dir --require-hashes \
+    -r requirements-production.lock
 COPY chosenbbh ./chosenbbh
 USER 10001:10001
 CMD ["python", "-m", "uvicorn", "chosenbbh.server:create_configured_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]

@@ -47,8 +47,90 @@ if [[ ! "$http_port" =~ ^[0-9]+$ || ! "$https_port" =~ ^[0-9]+$ ]] \
 fi
 command -v docker >/dev/null || { echo "Docker is required" >&2; exit 1; }
 command -v base64 >/dev/null || { echo "The base64 utility is required" >&2; exit 1; }
+command -v id >/dev/null || { echo "The id utility is required" >&2; exit 1; }
+command -v mktemp >/dev/null || { echo "The mktemp utility is required" >&2; exit 1; }
+command -v stat >/dev/null || { echo "The stat utility is required" >&2; exit 1; }
 docker compose version >/dev/null || { echo "Docker Compose is required" >&2; exit 1; }
 docker info >/dev/null || { echo "The Docker service is not running" >&2; exit 1; }
+
+current_uid="$(id -u)"
+home_existed=false
+
+path_has_no_symlink_components() {
+  local absolute="$1" candidate="/" part
+  local -a components
+  IFS='/' read -r -a components <<< "${absolute#/}"
+  for part in "${components[@]}"; do
+    [[ -n "$part" ]] || continue
+    candidate="${candidate%/}/$part"
+    [[ ! -L "$candidate" ]] || return 1
+  done
+}
+
+secure_directory() {
+  local path="$1" owner
+  if [[ -e "$path" || -L "$path" ]]; then
+    [[ -d "$path" && ! -L "$path" ]] || {
+      echo "Unsafe installation directory: $path" >&2
+      exit 1
+    }
+  else
+    mkdir -m 700 -- "$path"
+  fi
+  path_has_no_symlink_components "$path" || {
+    echo "Installation paths cannot contain symbolic links: $path" >&2
+    exit 1
+  }
+  owner="$(stat -c '%u' -- "$path")"
+  [[ "$owner" == "$current_uid" ]] || {
+    echo "Installation directory is owned by another account: $path" >&2
+    exit 1
+  }
+  chmod 700 "$path"
+}
+
+require_safe_file_or_missing() {
+  local path="$1" owner links
+  if [[ -e "$path" || -L "$path" ]]; then
+    [[ -f "$path" && ! -L "$path" ]] || {
+      echo "Unsafe installation file: $path" >&2
+      exit 1
+    }
+    owner="$(stat -c '%u' -- "$path")"
+    links="$(stat -c '%h' -- "$path")"
+    [[ "$owner" == "$current_uid" && "$links" == "1" ]] || {
+      echo "Installation file has unsafe ownership or links: $path" >&2
+      exit 1
+    }
+  fi
+}
+
+atomic_private_write() {
+  local target="$1" directory temporary
+  directory="$(dirname -- "$target")"
+  temporary="$(mktemp "$directory/.chosenbbh-write.XXXXXX")"
+  if ! cat > "$temporary"; then
+    rm -f -- "$temporary"
+    return 1
+  fi
+  chmod 600 "$temporary"
+  mv -f -- "$temporary" "$target"
+}
+
+if [[ -e "$home" || -L "$home" ]]; then
+  home_existed=true
+else
+  parent="$(dirname -- "$home")"
+  [[ -d "$parent" && ! -L "$parent" ]] || {
+    echo "The parent of --home must be an existing real directory" >&2
+    exit 1
+  }
+  path_has_no_symlink_components "$parent" || {
+    echo "Installation paths cannot contain symbolic links: $parent" >&2
+    exit 1
+  }
+fi
+secure_directory "$home"
 
 private="$home/private"
 research="$home/research"
@@ -60,7 +142,23 @@ complete="$home/installation.complete"
 compose_file="$root/deployment/compose.standalone.yml"
 
 umask 077
-mkdir -p "$private" "$research"
+if [[ "$home_existed" == true && ! -e "$complete" && ! -L "$complete" ]]; then
+  shopt -s nullglob dotglob
+  existing_entries=("$home"/*)
+  shopt -u nullglob dotglob
+  if (( ${#existing_entries[@]} > 0 )); then
+    echo "Refusing a pre-populated --home without a valid ChosenBBH installation marker" >&2
+    exit 1
+  fi
+fi
+
+require_safe_file_or_missing "$complete"
+secure_directory "$private"
+secure_directory "$research"
+for private_file in "$compose_env" "$app_env" "$postgres_password_file" \
+    "$owner_password_file"; do
+  require_safe_file_or_missing "$private_file"
+done
 
 compose() {
   docker compose --project-name chosenbbh --env-file "$compose_env" -f "$compose_file" "$@"
@@ -123,11 +221,11 @@ fi
 
 postgres_password="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
 mfa_key="$(new_mfa_key)"
-printf '%s\n' "$postgres_password" > "$postgres_password_file"
-printf '%s\n' "$owner_password" > "$owner_password_file"
+printf '%s\n' "$postgres_password" | atomic_private_write "$postgres_password_file"
+printf '%s\n' "$owner_password" | atomic_private_write "$owner_password_file"
 unset owner_password owner_password_confirmation
 
-cat > "$app_env" <<EOF
+atomic_private_write "$app_env" <<EOF
 CHOSENBBH_ENV=production
 CHOSENBBH_REQUIRE_MFA=true
 CHOSENBBH_MFA_ENCRYPTION_KEY=$mfa_key
@@ -139,7 +237,7 @@ CHOSENBBH_DATABASE_PASSWORD_FILE=/run/secrets/postgres_password
 EOF
 unset mfa_key
 
-cat > "$compose_env" <<EOF
+atomic_private_write "$compose_env" <<EOF
 CHOSENBBH_HOME=$home
 CHOSENBBH_DOMAIN=$domain
 CHOSENBBH_HTTP_PORT=$http_port
@@ -163,7 +261,7 @@ compose build api
 compose up -d database
 compose --profile setup run --rm bootstrap
 compose up -d api research-worker owned-web-probe-worker owned-web-recheck-worker source-security-worker source-security-recheck-worker scheduler caddy
-touch "$complete"
+printf '%s\n' 'complete' | atomic_private_write "$complete"
 cleanup_owner_password
 trap - EXIT
 

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import socketserver
+import subprocess
 from tempfile import TemporaryDirectory
 import threading
 import time
@@ -174,6 +175,22 @@ class DaybreakSecurityFixTests(unittest.TestCase):
             'settings.py': b"api_key = 'predictable-secret-two'\n"})
         self.assertEqual(first[0]['evidence_sha256'], second[0]['evidence_sha256'])
         self.assertEqual(first[0]['id'], second[0]['id'])
+
+    def test_javascript_dependency_finding_does_not_disclose_manifest_text(self):
+        from chosenbbh.source_security_scan import _fixed_checks
+
+        private_name = 'private-customer-project-name'
+        private_version = 'git+https://private.example.test/repository'
+        findings = _fixed_checks({'package.json': json.dumps({
+            'dependencies': {private_name: private_version},
+        }).encode()})
+        encoded = json.dumps(findings)
+        self.assertEqual(findings[0]['rule_id'],
+                         'dependency.javascript_unpinned')
+        self.assertNotIn(private_name, encoded)
+        self.assertNotIn(private_version, encoded)
+        self.assertEqual(findings[0]['message'],
+                         'A JavaScript dependency is not pinned exactly.')
 
     def test_each_owner_must_clear_its_own_global_stop(self):
         with TemporaryDirectory() as directory:
@@ -486,9 +503,15 @@ class DaybreakSecurityFixTests(unittest.TestCase):
 
         root = Path(__file__).resolve().parents[1]
         installer = (root / 'install.sh').read_text()
+        dockerfile = (root / 'deployment/Dockerfile').read_text()
+        production_lock = (root / 'requirements-production.lock').read_text()
         self.assertIn('CHOSENBBH_REQUIRE_MFA=true', installer)
         self.assertNotIn('CHOSENBBH_REQUIRE_MFA=false', installer)
         self.assertIn('CHOSENBBH_MFA_ENCRYPTION_KEY=$mfa_key', installer)
+        self.assertIn('COPY requirements-production.lock ./', dockerfile)
+        self.assertIn('--require-hashes', dockerfile)
+        self.assertNotIn('--upgrade pip', dockerfile)
+        self.assertGreater(production_lock.count('--hash=sha256:'), 40)
         with patch.dict(os.environ, {
                 'CHOSENBBH_DATABASE_URL': 'postgresql://unused',
                 'CHOSENBBH_ENV': 'production',
@@ -496,6 +519,39 @@ class DaybreakSecurityFixTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,
                                         'Production requires multi-factor'):
                 create_app()
+
+    def test_installer_rejects_a_prepopulated_symlink_home(self):
+        root = Path(__file__).resolve().parents[1]
+        with TemporaryDirectory() as directory:
+            temporary = Path(directory).resolve()
+            fake_bin = temporary / 'bin'
+            fake_bin.mkdir()
+            docker = fake_bin / 'docker'
+            docker.write_text('#!/usr/bin/env bash\nexit 0\n')
+            docker.chmod(0o700)
+            stat_tool = fake_bin / 'stat'
+            stat_tool.write_text(
+                '#!/usr/bin/env python3\n'
+                'import os, sys\n'
+                'value = os.stat(sys.argv[-1], follow_symlinks=False)\n'
+                'print(value.st_uid if sys.argv[2] == "%u" else value.st_nlink)\n')
+            stat_tool.chmod(0o700)
+            outside = temporary / 'outside'
+            outside.mkdir()
+            home = temporary / 'home'
+            home.mkdir(mode=0o700)
+            (home / 'private').symlink_to(outside, target_is_directory=True)
+            environment = os.environ.copy()
+            environment['PATH'] = str(fake_bin) + os.pathsep + environment['PATH']
+            result = subprocess.run([
+                '/bin/bash', str(root / 'install.sh'),
+                '--domain', 'chosenbbh.example.test',
+                '--email', 'owner@example.test', '--home', str(home),
+            ], input='controlled-owner-password\ncontrolled-owner-password\n',
+                text=True, capture_output=True, env=environment, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Refusing a pre-populated --home', result.stderr)
+            self.assertEqual(list(outside.iterdir()), [])
 
     def test_semgrep_capture_rejects_parent_directory_swap(self):
         from chosenbbh.tool_adapters.general_semgrep_runtime import (

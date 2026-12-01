@@ -356,10 +356,9 @@ def _fixed_checks(captured: dict[str, bytes], authorization_check=None) -> list[
                             if (isinstance(name, str) and isinstance(version, str)
                                     and (version in {"*", "latest"}
                                          or version.startswith(("^", "~", ">", "<", "git+", "http:")))):
-                                evidence = f"{group}:{name}:{version}".encode()
                                 _add(findings, _finding("dependency.javascript_unpinned",
                                     "dependency", path, 1,
-                                    f"JavaScript dependency {name} is not pinned exactly.", evidence))
+                                    "A JavaScript dependency is not pinned exactly.", b""))
     findings.sort(key=lambda item: (item["category"], item["path"],
                                     item["line"], item["rule_id"]))
     return findings
