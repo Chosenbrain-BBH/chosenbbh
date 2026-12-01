@@ -14,6 +14,9 @@ from .owned_web_recheck import recheck
 from .team_notifications import record as notify_team
 
 
+RECHECK_LEASE_SECONDS = 300
+
+
 class OwnedWebRecheckJobs:
     def __init__(self, engine):
         self.engine = engine
@@ -69,7 +72,8 @@ class OwnedWebRecheckJobs:
             changed = conn.execute(update(jobs).where(jobs.c.scan_job_id == identifier,
                 jobs.c.state == "queued").values(state="running",
                 attempts=row["attempts"] + 1, lease_token=token,
-                lease_until=now + 180, error_code=None)).rowcount
+                lease_until=now + RECHECK_LEASE_SECONDS,
+                error_code=None)).rowcount
             if changed != 1:
                 return False
         try:

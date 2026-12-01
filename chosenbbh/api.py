@@ -267,7 +267,7 @@ class EngineeringConsentInput(StrictInput):
     source_transfer_and_draft_retention_approved: StrictBool
 
 
-def create_api(engine, *, require_tls=True, mfa_key=None, require_mfa=False, notifications=None, software_review_source=None, engineering_consent_catalog=None, software_comparison_source=None, software_response_source=None, research_keys=None, runtime_observer_public_key=None, report_delivery_configuration=None, scanner_report_review_service=None, scanner_submission_approval_store=None, scanner_method_review_store=None, scanner_grant_authority=None, owned_test_job_dispatcher=None):
+def create_api(engine, *, require_tls=True, mfa_key=None, require_mfa=False, notifications=None, software_review_source=None, engineering_consent_catalog=None, software_comparison_source=None, software_response_source=None, research_keys=None, runtime_observer_public_key=None, report_delivery_configuration=None, scanner_report_review_service=None, scanner_submission_approval_store=None, scanner_method_review_store=None, scanner_grant_authority=None, owned_test_job_dispatcher=None, max_request_body_bytes=1_048_576):
     from .runtime_observation_history import RuntimeObservationHistory
     runtime_history = (RuntimeObservationHistory(engine, runtime_observer_public_key)
         if runtime_observer_public_key is not None else None)
@@ -314,6 +314,9 @@ def create_api(engine, *, require_tls=True, mfa_key=None, require_mfa=False, not
         scanner_outcome_reader = ScannerHackerOneOutcomeReader(
             engine, scanner_submission_approval_store)
     app = FastAPI(title="chosenbbh", docs_url=None, redoc_url=None, openapi_url=None)
+    from .http_limits import RequestBodyLimitMiddleware
+    app.add_middleware(RequestBodyLimitMiddleware,
+                       max_body_bytes=max_request_body_bytes)
     app.state.owned_test_job_dispatcher = owned_test_job_dispatcher
     app.state.owned_test_worker_status = 'not_configured'
     app.state.owned_test_report_store_status = 'not_configured'
@@ -361,6 +364,11 @@ def create_api(engine, *, require_tls=True, mfa_key=None, require_mfa=False, not
         except AccessDenied:
             raise HTTPException(401, "Session invalid or expired", headers={"WWW-Authenticate": "Bearer"})
 
+    def owner(user=Depends(actor)):
+        if user.get('role') != 'owner':
+            raise AccessDenied('Team owner required')
+        return user
+
     from .validation_authorization_api import install_routes as install_validation_authorization_routes
     install_validation_authorization_routes(app,engine,actor,token)
     from .validation_credential_api import install_routes as install_validation_credential_routes
@@ -377,9 +385,11 @@ def create_api(engine, *, require_tls=True, mfa_key=None, require_mfa=False, not
     install_web_dashboard_routes(app)
 
     @app.post("/auth/login")
-    def login(data: LoginInput):
+    def login(data: LoginInput, request: Request):
         try:
-            value = accounts.login(data.email, data.password, data.otp, data.recovery_code)
+            source = request.client.host if request.client is not None else 'unknown'
+            value = accounts.login(data.email, data.password, data.otp,
+                                   data.recovery_code, source=source)
         except (AccessDenied, ValueError):
             raise HTTPException(401, "Login unavailable or credentials invalid")
         user = accounts.authenticate(value, allow_enrollment=True)
@@ -457,7 +467,7 @@ def create_api(engine, *, require_tls=True, mfa_key=None, require_mfa=False, not
         except AccessDenied:
             raise
         except ValueError:
-            raise HTTPException(409, "Accepted invitation cannot be revoked; account is unchanged")
+            raise HTTPException(409, "Team membership could not be revoked")
 
     @app.get("/records")
     def list_records(kind: Optional[str] = None, before_record: Optional[str] = None, user=Depends(actor)):
@@ -954,11 +964,11 @@ def create_api(engine, *, require_tls=True, mfa_key=None, require_mfa=False, not
         return ConfigurationScheduler(engine).list_schedules(user)
 
     @app.post("/jobs", status_code=202)
-    def enqueue(data: JobInput, user=Depends(actor)):
+    def enqueue(data: JobInput, user=Depends(owner)):
         return {"job_id": queue.enqueue(user, data.authorization_id, data.dedupe_key)}
 
     @app.post('/model-jobs', status_code=202)
-    def enqueue_model(data: ModelJobInput, user=Depends(actor)):
+    def enqueue_model(data: ModelJobInput, user=Depends(owner)):
         return {'job_id': queue.enqueue(user, data.authorization_id, data.dedupe_key,
             price_policy_id=data.price_policy_id)}
 
@@ -1452,23 +1462,23 @@ def create_api(engine, *, require_tls=True, mfa_key=None, require_mfa=False, not
         return validation_queue.list_jobs(user)
 
     @app.post("/validation-jobs", status_code=202)
-    def enqueue_validation(data: JobInput, user=Depends(actor)):
+    def enqueue_validation(data: JobInput, user=Depends(owner)):
         return {"job_id": validation_queue.enqueue(user, data.authorization_id, data.dedupe_key)}
 
     @app.post("/validation-jobs/{job_id}/cancel", status_code=204)
-    def cancel_validation(job_id: str, user=Depends(actor)):
+    def cancel_validation(job_id: str, user=Depends(owner)):
         validation_queue.cancel(user, job_id)
 
     @app.post("/operations/pause", status_code=204)
-    def pause(data: PauseInput, user=Depends(actor)):
+    def pause(data: PauseInput, user=Depends(owner)):
         queue.pause(user, data.paused)
 
     @app.post("/jobs/{job_id}/cancel", status_code=204)
-    def cancel(job_id: str, user=Depends(actor)):
+    def cancel(job_id: str, user=Depends(owner)):
         queue.cancel(user, job_id)
 
     @app.post("/operations/emergency-stop", status_code=204)
-    def emergency_stop(data: StopInput, user=Depends(actor)):
+    def emergency_stop(data: StopInput, user=Depends(owner)):
         queue.emergency_stop(user, data.stopped)
 
     @app.get("/schedules")
@@ -1476,7 +1486,7 @@ def create_api(engine, *, require_tls=True, mfa_key=None, require_mfa=False, not
         return scheduler.list_schedules(user)
 
     @app.post("/schedules/{schedule_id}/disable", status_code=204)
-    def disable_schedule(schedule_id: str, user=Depends(actor)):
+    def disable_schedule(schedule_id: str, user=Depends(owner)):
         scheduler.disable(user, schedule_id)
 
     from .owned_web_probe_api import install_routes as install_owned_web_probe_routes

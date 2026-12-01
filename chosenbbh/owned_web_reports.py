@@ -79,7 +79,9 @@ def build(job: dict) -> dict:
 def _cell(value) -> str:
     if value is None:
         return "—"
-    return str(value).replace("|", "\\|").replace("\n", " ")
+    value = str(value).replace("\r", " ").replace("\n", " ")
+    dangerous = "\\`[]<>!|"
+    return value.translate({ord(char): f"&#{ord(char)};" for char in dangerous})
 
 
 def markdown(report: dict) -> str:
@@ -87,7 +89,7 @@ def markdown(report: dict) -> str:
     for finding in report["findings"]:
         location = _cell(finding["path"])
         if finding["parameter"]:
-            location += " (`" + _cell(finding["parameter"]) + "`)"
+            location += " (" + _cell(finding["parameter"]) + ")"
         rows.append("| {} | {} | {} | {} |".format(
             finding["number"], _cell(finding["kind"]), location,
             _cell(finding["proof_state"])))
@@ -123,11 +125,16 @@ def markdown(report: dict) -> str:
 ## Limitations
 
 {limitations_text}
-""".format(**report, table=table,
+""".format(title=_cell(report['title']), origin=_cell(report['origin']),
+           job_id=_cell(report['job_id']), scan_state=_cell(report['scan_state']),
+           proof_state=_cell(report['proof_state']),
+           request_count=report['request_count'], request_budget=report['request_budget'],
+           asset_count=report['asset_count'], api_endpoint_count=report['api_endpoint_count'],
+           finding_count=report['finding_count'], table=table,
            service_summary=("{application_protocol} on TCP {port} returned HTTP {http_status}".format(
                **report["service"]) if report["service"] else "not available"),
            proof_service_summary=("{application_protocol} on TCP {port} returned HTTP {http_status}".format(
                **report["proof_service"]) if report["proof_service"] else "not available"),
-           scan_hash=report["scan_evidence_sha256"],
-           proof_hash=report["proof_evidence_sha256"] or "not available",
+           scan_hash=_cell(report["scan_evidence_sha256"]),
+           proof_hash=_cell(report["proof_evidence_sha256"] or "not available"),
            limitations_text=limitations)

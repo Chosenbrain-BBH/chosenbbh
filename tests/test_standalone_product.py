@@ -88,11 +88,14 @@ class StandaloneProductTests(unittest.TestCase):
         text = bootstrap.read_text()
         self.assertIn("https://github.com/Chosenbrain-BBH/chosenbbh.git", text)
         self.assertIn('"$release/install.sh"', text)
+        self.assertIn('^[0-9a-f]{40}$', text)
+        self.assertNotIn("CHOSENBBH_REPOSITORY_REF:-main", text)
         self.assertNotIn("version 0", text.lower())
 
     def test_readme_is_current_product_guidance_not_historical_release_state(self):
         text = (ROOT / "README.md").read_text()
-        self.assertIn("curl -fsSL", text)
+        self.assertIn("curl -fsSLo", text)
+        self.assertIn("sha256sum -c -", text)
         self.assertIn("What works now", text)
         self.assertIn("Not yet supported or not yet product-verified", text)
         self.assertNotIn("Svaultai", text)

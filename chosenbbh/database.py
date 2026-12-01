@@ -514,6 +514,17 @@ invitations = Table("invitations", metadata,
     Column("role", String(20), nullable=False), Column("expires_at", Integer, nullable=False),
     Column("consumed", Boolean, nullable=False, default=False),
     Column("created_by", String(36), ForeignKey("users.id"), nullable=False))
+team_memberships = Table("team_memberships", metadata,
+    Column("user_id", String(36), ForeignKey("users.id"), primary_key=True),
+    Column("owner_id", String(36), ForeignKey("users.id"), nullable=False),
+    Column("invitation_digest", String(64), ForeignKey("invitations.digest"),
+           nullable=False, unique=True),
+    Column("active", Boolean, nullable=False),
+    Column("created_at", Integer, nullable=False),
+    Column("revoked_at", Integer),
+    CheckConstraint("(active = TRUE AND revoked_at IS NULL) OR "
+                    "(active = FALSE AND revoked_at IS NOT NULL)",
+                    name="team_membership_active_revoke_pair"))
 invitation_revocations = Table("invitation_revocations", metadata,
     Column("digest", String(64), ForeignKey("invitations.digest"), primary_key=True),
     Column("revoked_by", String(36), ForeignKey("users.id"), nullable=False),

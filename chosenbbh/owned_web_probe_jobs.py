@@ -17,6 +17,9 @@ from .database import (authorized_targets as targets,
 from .owned_web_probe import scan
 from .owned_web_nuclei import enabled as nuclei_enabled, scan as scan_nuclei
 from .team_notifications import record as notify_team
+
+
+PROBE_LEASE_SECONDS = 360
 from .teams import team_owner_id
 
 class OwnedWebProbeJobs:
@@ -146,7 +149,8 @@ class OwnedWebProbeJobs:
                 return True
             changed = conn.execute(update(jobs).where(jobs.c.id == identifier,
                 jobs.c.state == "queued").values(state="running", attempts=row["attempts"] + 1,
-                started_at=now, lease_token=token, lease_until=now + 180,
+                started_at=now, lease_token=token,
+                lease_until=now + PROBE_LEASE_SECONDS,
                 error_code=None)).rowcount
             if changed != 1:
                 return False

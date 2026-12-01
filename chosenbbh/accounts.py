@@ -10,7 +10,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 
-from .database import users, invitations, invitation_revocations, sessions, audit_events, login_limits, mfa_sessions
+from .database import (users, invitations, invitation_revocations, sessions,
+    audit_events, login_limits, mfa_sessions, team_memberships)
 
 
 class AccessDenied(ValueError):
@@ -52,7 +53,11 @@ def audit(connection, actor, event, reference):
         event=event, reference=reference, created_at=int(time.time())))
 
 
-def reserve_attempt(engine, identity, now):
+def reserve_attempt(engine, identity, now, maximum=5):
+    if type(identity) is not str or not 1 <= len(identity) <= 300:
+        raise AccessDenied("Login unavailable; retry later")
+    if type(maximum) is not int or not 1 <= maximum <= 1000:
+        raise ValueError("Invalid login attempt limit")
     key = digest(identity)
     with engine.begin() as conn:
         conn.execute(delete(login_limits).where(login_limits.c.key == key, login_limits.c.window_start <= now - 900))
@@ -60,7 +65,8 @@ def reserve_attempt(engine, identity, now):
         conn.execute(dialect_insert(login_limits).values(key=key, attempts=0, window_start=now)
             .on_conflict_do_nothing(index_elements=[login_limits.c.key]))
         reserved = conn.execute(update(login_limits).where(login_limits.c.key == key,
-            login_limits.c.attempts < 5).values(attempts=login_limits.c.attempts + 1))
+            login_limits.c.attempts < maximum).values(
+                attempts=login_limits.c.attempts + 1))
         if reserved.rowcount != 1:
             raise AccessDenied("Login unavailable; retry later")
 
@@ -110,7 +116,7 @@ class Accounts:
                 .order_by(invitations.c.expires_at.desc(), invitations.c.digest).limit(200)).mappings()
             return [{'id': row['digest'], 'email': row['email'], 'role': row['role'],
                      'expires_at': row['expires_at'], 'revoked_at': row['revoked_at'],
-                     'status': 'accepted' if row['consumed'] else 'revoked' if row['revoked_at'] is not None
+                     'status': 'revoked' if row['revoked_at'] is not None else 'accepted' if row['consumed']
                                else 'expired' if row['expires_at'] <= now else 'pending'} for row in rows]
 
     def revoke_invitation(self, actor, identifier):
@@ -127,10 +133,25 @@ class Accounts:
                 invitation_revocations.c.digest == identifier)).first()
             if previous:
                 return
-            if invitation['consumed']:
-                raise ValueError('Accepted invitation cannot be revoked; account is unchanged')
+            revoked_at = int(time.time())
             conn.execute(insert(invitation_revocations).values(digest=identifier,
-                revoked_by=actor['id'], revoked_at=int(time.time())))
+                revoked_by=actor['id'], revoked_at=revoked_at))
+            if invitation['consumed']:
+                membership = conn.execute(select(team_memberships).where(
+                    team_memberships.c.invitation_digest == identifier,
+                    team_memberships.c.owner_id == actor['id'],
+                    team_memberships.c.active.is_(True))).mappings().first()
+                if membership is None:
+                    raise AccessDenied('Accepted team membership is unavailable')
+                conn.execute(update(team_memberships).where(
+                    team_memberships.c.user_id == membership['user_id'],
+                    team_memberships.c.active.is_(True)).values(
+                        active=False, revoked_at=revoked_at))
+                conn.execute(update(users).where(
+                    users.c.id == membership['user_id']).values(active=False))
+                conn.execute(update(sessions).where(
+                    sessions.c.user_id == membership['user_id']).values(revoked=True))
+                audit(conn, actor['id'], 'team_member_revoked', membership['user_id'])
             audit(conn, actor['id'], 'invitation_revoked', identifier)
 
     def register(self, token, email, password):
@@ -164,6 +185,9 @@ class Accounts:
                     raise AccessDenied("Invitation is invalid or unavailable")
                 conn.execute(insert(users).values(id=identifier, email=email, password_hash=encoded,
                     role=invitation["role"], active=True))
+                conn.execute(insert(team_memberships).values(user_id=identifier,
+                    owner_id=invitation['created_by'], invitation_digest=digest(token),
+                    active=True, created_at=int(time.time()), revoked_at=None))
                 audit(conn, identifier, "invitation_accepted", digest(token))
                 from .team_notifications import record as notify_team
                 notify_team(conn, invitation["created_by"], kind="team_member_joined",
@@ -174,10 +198,14 @@ class Accounts:
             raise AccessDenied("Invitation is invalid or unavailable") from exc
         return identifier
 
-    def login(self, email, password, otp=None, recovery_code=None):
+    def login(self, email, password, otp=None, recovery_code=None, *, source=None):
         email = normalize_email(email)
         now = int(time.time())
-        reserve_attempt(self.engine, email, now)
+        source = source.strip().lower() if isinstance(source, str) else "direct"
+        if not source or len(source) > 200 or any(char.isspace() for char in source):
+            source = "unknown"
+        reserve_attempt(self.engine, "source:" + source, now, 20)
+        reserve_attempt(self.engine, "identity:" + email, now, 5)
         with self.engine.connect() as conn:
             user = conn.execute(select(users).where(users.c.email == email)).mappings().first()
         valid = password_matches(password, user["password_hash"] if user else self.dummy_hash)

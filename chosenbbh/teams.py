@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import time
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, insert
 
 from .accounts import AccessDenied
 from .activity import snapshot as activity_snapshot
 from .database import (invitation_revocations, invitations,
-    owned_web_probe_jobs as jobs, owned_web_recheck_jobs as rechecks, users)
+    owned_web_probe_jobs as jobs, owned_web_recheck_jobs as rechecks, users,
+    team_memberships)
 from .database import (source_security_jobs as source_jobs,
     source_security_recheck_jobs as source_rechecks)
 
@@ -25,17 +26,39 @@ def team_owner_id(conn, actor: dict) -> str:
         raise AccessDenied("Active team account required")
     if account["role"] == "owner":
         return account["id"]
-    owners = users.alias("team_owners")
-    matches = conn.execute(select(invitations.c.created_by).join(
-        owners, owners.c.id == invitations.c.created_by).where(
-        invitations.c.email == account["email"],
-        invitations.c.role == account["role"],
-        invitations.c.consumed.is_(True),
-        owners.c.role == "owner", owners.c.active.is_(True))
-        .order_by(invitations.c.expires_at.desc()).limit(2)).scalars().all()
-    if len(matches) != 1:
+    owner = users.alias("team_owner")
+    membership = conn.execute(select(team_memberships.c.owner_id).join(
+        owner, owner.c.id == team_memberships.c.owner_id).where(
+        team_memberships.c.user_id == account['id'],
+        team_memberships.c.active.is_(True),
+        owner.c.role == 'owner', owner.c.active.is_(True))).scalar_one_or_none()
+    if membership is None:
         raise AccessDenied("Active team membership unavailable")
-    return matches[0]
+    return membership
+
+
+def backfill_memberships(conn) -> None:
+    """Bind an unambiguous legacy accepted invitation to its exact account."""
+    existing = set(conn.execute(select(team_memberships.c.user_id)).scalars())
+    accounts = conn.execute(select(users).where(
+        users.c.role.in_(['researcher', 'reviewer']))).mappings().all()
+    for account in accounts:
+        if account['id'] in existing:
+            continue
+        matches = conn.execute(select(invitations).where(
+            invitations.c.email == account['email'],
+            invitations.c.role == account['role'],
+            invitations.c.consumed.is_(True),
+            ~select(invitation_revocations.c.digest).where(
+                invitation_revocations.c.digest == invitations.c.digest).exists()
+        ).limit(2)).mappings().all()
+        if len(matches) == 1:
+            row = matches[0]
+            conn.execute(insert(team_memberships).values(
+                user_id=account['id'], owner_id=row['created_by'],
+                invitation_digest=row['digest'], active=bool(account['active']),
+                created_at=int(time.time()),
+                revoked_at=None if account['active'] else int(time.time())))
 
 
 def require_team_owner(conn, actor: dict) -> str:
@@ -63,18 +86,22 @@ class Teams:
                 invitations.c.created_by == owner_id)
                 .order_by(invitations.c.expires_at.desc(), invitations.c.digest)
                 .limit(200)).mappings().all()
-            accounts = {row["email"]: dict(row) for row in conn.execute(
-                select(users.c.id, users.c.email, users.c.role, users.c.active).where(
-                    users.c.email.in_([row["email"] for row in invite_rows])
-                )).mappings()} if invite_rows else {}
+            accounts = {row['invitation_digest']: dict(row) for row in conn.execute(
+                select(team_memberships.c.invitation_digest, users.c.id,
+                    users.c.email, users.c.role, users.c.active,
+                    team_memberships.c.active.label('membership_active')).join(
+                        users, users.c.id == team_memberships.c.user_id).where(
+                        team_memberships.c.owner_id == owner_id)
+                ).mappings()}
         members = [dict(owner, membership="owner")]
         invitations_view = []
         for row in invite_rows:
-            account = accounts.get(row["email"])
+            account = accounts.get(row['digest'])
             accepted = (row["consumed"] and account is not None
-                        and account["role"] == row["role"])
-            status = ("accepted" if accepted else "revoked"
-                      if row["revoked_at"] is not None else "expired"
+                        and account["role"] == row["role"]
+                        and account['active'] and account['membership_active'])
+            status = ("revoked" if row["revoked_at"] is not None else "accepted" if accepted
+                      else "expired"
                       if row["expires_at"] <= now else "pending")
             if accepted and not any(item["id"] == account["id"] for item in members):
                 members.append(dict(account, membership=row["role"]))

@@ -26,6 +26,7 @@ jobs:
       - name: Run standalone product tests
         run: >-
           python -m pytest -q -p no:cacheprovider
+          tests/test_daybreak_security_fixes.py
           tests/test_authorized_target_workflow.py
           tests/test_owned_web_probe.py
           tests/test_owned_web_probe_control.py

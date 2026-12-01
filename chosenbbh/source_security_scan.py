@@ -69,34 +69,39 @@ def normalize_relative_path(value: str) -> str:
     return path.as_posix()
 
 
-def _root(research_root: Path, relative_path: str) -> Path:
+def _open_project(research_root: Path, relative_path: str) -> int:
     if not isinstance(research_root, Path) or not research_root.is_absolute():
         raise SourceSecurityFailed("Absolute research root required")
     relative = normalize_relative_path(relative_path)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor = None
     try:
-        root = research_root.resolve(strict=True)
-        if research_root.is_symlink() or not root.is_dir():
+        descriptor = os.open(research_root, flags)
+        root_info = os.fstat(descriptor)
+        if not stat.S_ISDIR(root_info.st_mode):
             raise SourceSecurityFailed("Research root is unavailable")
-        current = root
         for part in PurePosixPath(relative).parts:
-            current = current / part
-            if current.is_symlink():
-                raise SourceSecurityFailed("Source folder aliases are not accepted")
-        project = current.resolve(strict=True)
-        if not project.is_relative_to(root) or not project.is_dir():
-            raise SourceSecurityFailed("Source folder is outside the research root")
-        return project
-    except (OSError, RuntimeError) as error:
+            child = os.open(part, flags, dir_fd=descriptor)
+            info = os.fstat(child)
+            if not stat.S_ISDIR(info.st_mode):
+                os.close(child)
+                raise SourceSecurityFailed("Source folder is unavailable")
+            os.close(descriptor)
+            descriptor = child
+        return descriptor
+    except OSError as error:
+        if descriptor is not None:
+            os.close(descriptor)
         raise SourceSecurityFailed("Source folder is unavailable") from error
 
 
-def _read_regular(path: Path) -> bytes:
+def _read_regular(directory: int, name: str, before: os.stat_result) -> bytes:
     try:
-        before = path.lstat()
         if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
                 or before.st_size < 0 or before.st_size > MAX_FILE_BYTES):
             raise SourceSecurityFailed("Source file type or size is unsupported")
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             dir_fd=directory)
         with os.fdopen(descriptor, "rb") as stream:
             opened = os.fstat(stream.fileno())
             marker = (before.st_dev, before.st_ino, before.st_size,
@@ -106,7 +111,7 @@ def _read_regular(path: Path) -> bytes:
                 raise SourceSecurityFailed("Source file changed during capture")
             data = stream.read(MAX_FILE_BYTES + 1)
             after = os.fstat(stream.fileno())
-        current = path.lstat()
+        current = os.stat(name, dir_fd=directory, follow_symlinks=False)
         if (len(data) > MAX_FILE_BYTES or len(data) != before.st_size
                 or any(marker != (item.st_dev, item.st_ino, item.st_size,
                                   item.st_mtime_ns, item.st_ctime_ns)
@@ -117,18 +122,19 @@ def _read_regular(path: Path) -> bytes:
         raise SourceSecurityFailed("Source file became unavailable") from error
 
 
-def _capture(project: Path) -> tuple[dict[str, bytes], dict]:
+def _capture(project: int) -> tuple[dict[str, bytes], dict]:
     captured: dict[str, bytes] = {}
     skipped = {"generated_directory": 0, "unsupported_type": 0,
                "oversized_or_linked": 0, "non_utf8": 0}
     total = 0
 
-    def walk(directory: Path, prefix: tuple[str, ...]) -> None:
+    def walk(directory: int, prefix: tuple[str, ...]) -> None:
         nonlocal total
         if len(prefix) > 30:
             raise SourceSecurityFailed("Source directory depth exceeded")
         try:
-            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+            with os.scandir(directory) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name)
         except OSError as error:
             raise SourceSecurityFailed("Source directory changed during capture") from error
         for entry in entries:
@@ -142,17 +148,31 @@ def _capture(project: Path) -> tuple[dict[str, bytes], dict]:
                 info = entry.stat(follow_symlinks=False)
             except OSError as error:
                 raise SourceSecurityFailed("Source entry changed during capture") from error
-            path = directory / name
             if stat.S_ISDIR(info.st_mode):
                 if name in EXCLUDED_DIRECTORIES:
                     skipped["generated_directory"] += 1
                 else:
-                    walk(path, (*prefix, name))
+                    try:
+                        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY
+                            | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+                        opened = os.fstat(child)
+                        if ((opened.st_dev, opened.st_ino, opened.st_mode)
+                                != (info.st_dev, info.st_ino, info.st_mode)):
+                            raise SourceSecurityFailed(
+                                "Source directory changed during capture")
+                        walk(child, (*prefix, name))
+                    except OSError as error:
+                        raise SourceSecurityFailed(
+                            "Source directory changed during capture") from error
+                    finally:
+                        if 'child' in locals():
+                            os.close(child)
+                            del child
                 continue
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 skipped["oversized_or_linked"] += 1
                 continue
-            suffix = path.suffix.lower()
+            suffix = Path(name).suffix.lower()
             if not (suffix in TEXT_SUFFIXES or name in TEXT_NAMES
                     or name.startswith(".env")):
                 skipped["unsupported_type"] += 1
@@ -160,7 +180,7 @@ def _capture(project: Path) -> tuple[dict[str, bytes], dict]:
             if info.st_size > MAX_FILE_BYTES:
                 skipped["oversized_or_linked"] += 1
                 continue
-            data = _read_regular(path)
+            data = _read_regular(directory, name, info)
             total += len(data)
             if total > MAX_TOTAL_BYTES or len(captured) >= MAX_FILES:
                 raise SourceSecurityFailed("Source capture resource limit exceeded")
@@ -357,7 +377,11 @@ def _bandit(captured: dict[str, bytes]) -> tuple[list[dict], dict]:
                 continue
             filename = row.get("filename")
             try:
-                relative = Path(filename).resolve().relative_to(workspace.resolve()).as_posix()
+                candidate = Path(filename)
+                if not candidate.is_absolute():
+                    candidate = workspace / candidate
+                relative = candidate.resolve().relative_to(
+                    workspace.resolve()).as_posix()
             except (TypeError, ValueError, OSError):
                 continue
             line = row.get("line_number")
@@ -366,9 +390,13 @@ def _bandit(captured: dict[str, bytes]) -> tuple[list[dict], dict]:
             if (type(line) is not int or type(rule) is not str or type(message) is not str):
                 continue
             evidence = f"{rule}\0{relative}\0{line}".encode()
+            severity = str(row.get("issue_severity", "unknown")).lower()
+            redacted_message = (
+                f"Bandit {rule} reported a {severity}-severity source-code signal."
+            )
             item = _finding("bandit." + rule.lower(), "source", relative,
-                            line, message[:300], evidence, tool="bandit")
-            item["severity"] = str(row.get("issue_severity", "unknown")).lower()
+                            line, redacted_message, evidence, tool="bandit")
+            item["severity"] = severity
             item["confidence"] = str(row.get("issue_confidence", "unknown")).lower()
             findings.append(item)
         return findings, {"status": "completed", "files": len(python_files),
@@ -376,8 +404,11 @@ def _bandit(captured: dict[str, bytes]) -> tuple[list[dict], dict]:
 
 
 def scan(research_root: Path, relative_path: str) -> dict:
-    project = _root(research_root, relative_path)
-    captured, coverage = _capture(project)
+    project = _open_project(research_root, relative_path)
+    try:
+        captured, coverage = _capture(project)
+    finally:
+        os.close(project)
     manifest = _manifest_sha256(captured)
     findings = _fixed_checks(captured)
     bandit_findings, bandit = _bandit(captured)

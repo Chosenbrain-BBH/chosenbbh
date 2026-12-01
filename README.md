@@ -38,10 +38,16 @@ You need:
 - inbound TCP ports 80 and 443 available; and
 - permission to run Docker.
 
-Install ChosenBBH with one command:
+Install ChosenBBH from a reviewed immutable release commit. The exact command is
+published after each release together with the bootstrap SHA-256. Do not pipe a
+mutable branch directly into a shell.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Chosenbrain-BBH/chosenbbh/main/bootstrap.sh | bash -s -- --domain chosenbbh.example.com --email owner@example.com
+release_commit='<40-character release commit>'
+bootstrap_sha256='<published bootstrap SHA-256>'
+curl -fsSLo /tmp/chosenbbh-bootstrap.sh "https://raw.githubusercontent.com/Chosenbrain-BBH/chosenbbh/${release_commit}/bootstrap.sh" && \
+  printf '%s  %s\n' "$bootstrap_sha256" /tmp/chosenbbh-bootstrap.sh | sha256sum -c - && \
+  bash /tmp/chosenbbh-bootstrap.sh --ref "$release_commit" --domain chosenbbh.example.com --email owner@example.com
 ```
 
 The installer asks for the first owner password without displaying it. It then
@@ -56,7 +62,7 @@ https://chosenbbh.example.com/app
 Private state is stored under `~/.chosenbbh` by default. Source checkouts are
 stored under `~/.local/share/chosenbbh`; each checkout is retained by commit so
 an update does not overwrite the previously installed source. Run the same
-command again to rebuild from the current public source while preserving the
+command again with a newly published release commit and digest to rebuild while preserving the
 database, accounts, targets, schedules, reports, and evidence.
 
 For a manual checkout:

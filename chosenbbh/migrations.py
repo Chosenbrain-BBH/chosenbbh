@@ -63,6 +63,7 @@ REVISIONS[74] = ('owned_web_probe_schedules',)
 REVISIONS[75] = ('team_notifications', 'team_notification_reads')
 REVISIONS[76] = ('source_projects', 'source_security_jobs',
     'source_security_recheck_jobs')
+REVISIONS[77] = ('team_memberships',)
 
 
 def verify_table(conn, table, *, reflection=None):
@@ -124,6 +125,9 @@ def upgrade(engine):
             if version == 32:
                 from .asset_attempts import backfill
                 backfill(conn)
+            if version == 77:
+                from .teams import backfill_memberships
+                backfill_memberships(conn)
             conn.execute(insert(schema_revisions).values(version=version, applied_at=int(time.time())))
             if version == 3:
                 conn.execute(insert(system_controls).values(id="global", emergency_stopped=False))

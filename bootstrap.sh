@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repository="${CHOSENBBH_REPOSITORY_URL:-https://github.com/Chosenbrain-BBH/chosenbbh.git}"
-ref="${CHOSENBBH_REPOSITORY_REF:-main}"
+ref="${CHOSENBBH_REPOSITORY_REF:-}"
 source_root="${CHOSENBBH_SOURCE_ROOT:-$HOME/.local/share/chosenbbh}"
 runtime_home="${CHOSENBBH_HOME:-$HOME/.chosenbbh}"
 domain=""
@@ -13,7 +13,7 @@ usage() {
 Install ChosenBBH from its public repository.
 
 Usage:
-  bootstrap.sh --domain chosenbbh.example.com --email owner@example.com
+  bootstrap.sh --domain chosenbbh.example.com --email owner@example.com --ref COMMIT
 
 Options:
   --domain NAME       DNS name already pointing at this server
@@ -21,7 +21,7 @@ Options:
   --home PATH         Persistent private data directory (default: ~/.chosenbbh)
   --source-root PATH  Release source directory (default: ~/.local/share/chosenbbh)
   --repository URL    Alternate Git repository
-  --ref REF           Git branch, tag, or commit (default: main)
+  --ref COMMIT        Required immutable 40-character Git commit
 EOF
 }
 
@@ -56,9 +56,8 @@ if [[ -z "$repository" || "$repository" == -* || "$repository" =~ [[:space:]] ]]
   echo "--repository must be a nonempty Git URL without whitespace" >&2
   exit 2
 fi
-if [[ ! "$ref" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ \
-      || "$ref" == *..* || "$ref" == */ || "$ref" == *'@{'* ]]; then
-  echo "--ref must be a safe Git branch, tag, or commit" >&2
+if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "--ref must be the immutable 40-character release commit" >&2
   exit 2
 fi
 
@@ -78,6 +77,10 @@ git -C "$temporary" remote add origin "$repository"
 git -C "$temporary" fetch -q --depth 1 origin "$ref"
 git -C "$temporary" checkout -q --detach FETCH_HEAD
 commit="$(git -C "$temporary" rev-parse --verify HEAD)"
+if [[ "$commit" != "$ref" ]]; then
+  echo "Fetched source does not match the requested release commit" >&2
+  exit 1
+fi
 release="$source_root/releases/$commit"
 if [[ -e "$release" && ! -d "$release/.git" ]]; then
   echo "Existing release path is not a Git checkout: $release" >&2
