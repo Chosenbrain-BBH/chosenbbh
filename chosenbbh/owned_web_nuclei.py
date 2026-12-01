@@ -9,6 +9,7 @@ from pathlib import Path
 import stat
 import subprocess  # nosec B404
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 
@@ -102,22 +103,32 @@ def _environment(root: Path) -> dict[str, str]:
     }
 
 
-def _run(argv: list[str], root: Path, *, timeout: int) -> subprocess.CompletedProcess:
-    try:
-        result = subprocess.run(  # nosec B603
-            argv,
-            cwd=root,
-            env=_environment(root),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise OwnedWebNucleiDenied("Pinned Nuclei process failed") from exc
-    if len(result.stdout) > MAX_OUTPUT_BYTES or len(result.stderr) > MAX_OUTPUT_BYTES:
-        raise OwnedWebNucleiDenied("Nuclei output exceeded its limit")
-    return result
+def _run(argv: list[str], root: Path, *, timeout: int,
+         authorization_check=None) -> subprocess.CompletedProcess:
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        try:
+            process = subprocess.Popen(  # nosec B603
+                argv, cwd=root, env=_environment(root),
+                stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
+            deadline = time.monotonic() + timeout
+            while process.poll() is None:
+                if (authorization_check is not None
+                        and not authorization_check()):
+                    process.kill()
+                    process.wait()
+                    raise OwnedWebNucleiDenied("Target authorization was revoked")
+                if time.monotonic() >= deadline:
+                    process.kill()
+                    process.wait()
+                    raise OwnedWebNucleiDenied("Pinned Nuclei process timed out")
+                time.sleep(0.1)
+        except OSError as exc:
+            raise OwnedWebNucleiDenied("Pinned Nuclei process failed") from exc
+        if stdout.tell() > MAX_OUTPUT_BYTES or stderr.tell() > MAX_OUTPUT_BYTES:
+            raise OwnedWebNucleiDenied("Nuclei output exceeded its limit")
+        stdout.seek(0); stderr.seek(0)
+        return subprocess.CompletedProcess(
+            argv, process.returncode, stdout.read(), stderr.read())
 
 
 def _observations(raw: bytes, origin: str) -> list[dict]:
@@ -142,15 +153,18 @@ def _observations(raw: bytes, origin: str) -> list[dict]:
     }]
 
 
-def scan(origin: str, *, allowed_origin: str) -> dict:
+def scan(origin: str, *, allowed_origin: str, authorization_check=None) -> dict:
     target = _origin(origin)
     if target != _origin(allowed_origin):
         raise OwnedWebNucleiDenied("Nuclei target differs from the configured private fixture")
+    if authorization_check is not None and not authorization_check():
+        raise OwnedWebNucleiDenied("Target authorization was revoked")
     binary = _binary()
     with tempfile.TemporaryDirectory(prefix="chosenbbh-owned-nuclei-") as temporary:
         root = Path(temporary).resolve()
         root.chmod(0o700)
-        version = _run([str(binary), "-version", "-duc", "-ni"], root, timeout=10)
+        version = _run([str(binary), "-version", "-duc", "-ni"], root,
+                       timeout=10, authorization_check=authorization_check)
         version_output = version.stdout + version.stderr
         if version.returncode != 0 or b"3.11.1" not in version_output:
             raise OwnedWebNucleiDenied("Pinned Nuclei version check failed")
@@ -162,7 +176,7 @@ def scan(origin: str, *, allowed_origin: str) -> dict:
             "-duc", "-ni", "-nc", "-silent", "-jsonl", "-omit-raw",
             "-rl", "2", "-c", "1", "-timeout", "2", "-retries", "0",
             "-max-host-error", "1",
-        ], root, timeout=30)
+        ], root, timeout=30, authorization_check=authorization_check)
         if (result.returncode != 0
                 or template.read_text(encoding="utf-8") != TEMPLATE):
             raise OwnedWebNucleiDenied("Pinned Nuclei fixture scan failed")

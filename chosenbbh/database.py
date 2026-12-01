@@ -612,6 +612,9 @@ run_quotas = Table("run_quotas", metadata,
     Column("utc_day", Integer, primary_key=True), Column("used", Integer, nullable=False))
 system_controls = Table("system_controls", metadata,
     Column("id", String(32), primary_key=True), Column("emergency_stopped", Boolean, nullable=False))
+emergency_stop_locks = Table("emergency_stop_locks", metadata,
+    Column("owner_id", String(36), ForeignKey("users.id"), primary_key=True),
+    Column("created_at", BigInteger, nullable=False))
 research_schedules = Table("research_schedules", metadata,
     Column("id", String(36), primary_key=True),
     Column("owner_id", String(36), ForeignKey("users.id"), nullable=False),

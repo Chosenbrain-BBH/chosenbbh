@@ -5,7 +5,30 @@ import json
 from sqlalchemy import select, insert, update, delete, or_, and_, exists, func, case, cast, JSON
 
 from .accounts import AccessDenied, audit
-from .database import records, access_grants, users, finding_identities, finding_observations
+from .database import (records, access_grants, users, finding_identities,
+    finding_observations, team_memberships)
+from .teams import team_owner_id
+
+
+def remove_cross_team_grants(conn) -> None:
+    """Remove legacy grants whose record owner and recipient are not teammates."""
+    owners = {row['id']: row['id'] for row in conn.execute(select(
+        users.c.id).where(users.c.role == 'owner', users.c.active.is_(True)
+        )).mappings()}
+    owners.update({row['user_id']: row['owner_id'] for row in conn.execute(select(
+        team_memberships.c.user_id, team_memberships.c.owner_id).join(
+            users, users.c.id == team_memberships.c.user_id).where(
+            team_memberships.c.active.is_(True), users.c.active.is_(True)
+        )).mappings()})
+    rows = conn.execute(select(access_grants.c.record_id,
+        access_grants.c.user_id, records.c.owner_id).join(
+            records, records.c.id == access_grants.c.record_id)).mappings().all()
+    for row in rows:
+        if (owners.get(row['owner_id']) is None
+                or owners.get(row['owner_id']) != owners.get(row['user_id'])):
+            conn.execute(delete(access_grants).where(
+                access_grants.c.record_id == row['record_id'],
+                access_grants.c.user_id == row['user_id']))
 
 
 class ControlStore:
@@ -38,8 +61,17 @@ class ControlStore:
         return identifier
 
     def visible(self, actor):
+        with self.engine.connect() as conn:
+            owner_id = team_owner_id(conn, actor)
+        owner_membership = team_memberships.alias('record_owner_membership')
+        same_team = or_(records.c.owner_id == owner_id, exists(select(
+            owner_membership.c.user_id).where(
+            owner_membership.c.user_id == records.c.owner_id,
+            owner_membership.c.owner_id == owner_id,
+            owner_membership.c.active.is_(True))))
         granted = exists(select(access_grants.c.record_id).where(
-            access_grants.c.record_id == records.c.id, access_grants.c.user_id == actor["id"]))
+            access_grants.c.record_id == records.c.id,
+            access_grants.c.user_id == actor["id"])) & same_team
         condition = or_(records.c.owner_id == actor["id"], granted) & records.c.kind.not_in(
             ('model_analysis_request', 'model_analysis_plan'))
         if actor["role"] == "reviewer":
@@ -155,6 +187,8 @@ class ControlStore:
                 users.c.active.is_(True))).mappings().first()
             if actor["role"] == "reviewer" or not record or not recipient:
                 raise AccessDenied("Grant not permitted")
+            if team_owner_id(conn, actor) != team_owner_id(conn, dict(recipient)):
+                raise AccessDenied("Record access is limited to the owning team")
             if recipient["role"] == "reviewer" and record["kind"] not in {"finding", "report"}:
                 raise AccessDenied("Reviewer access is restricted to findings and reports")
             if conn.execute(select(access_grants).where(access_grants.c.record_id == record_id,

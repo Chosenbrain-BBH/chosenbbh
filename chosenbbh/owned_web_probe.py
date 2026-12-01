@@ -28,7 +28,8 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def scan(origin: str, *, allowed_origin: str, max_requests: int = 40) -> dict:
+def scan(origin: str, *, allowed_origin: str, max_requests: int = 40,
+         authorization_check=None) -> dict:
     """Inspect only the exact owner-provided origin; return suspected signals."""
     parsed = urlsplit(origin)
     if (origin != allowed_origin or parsed.scheme not in {"http", "https"}
@@ -44,6 +45,8 @@ def scan(origin: str, *, allowed_origin: str, max_requests: int = 40) -> dict:
 
     def fetch(url, *, purpose="probe"):
         nonlocal count
+        if authorization_check is not None and not authorization_check():
+            raise PermissionError("Target authorization was revoked")
         target = urlsplit(urljoin(root + "/", url))
         if target.scheme != parsed.scheme or target.netloc != parsed.netloc:
             return None

@@ -5,14 +5,15 @@ import secrets
 import time
 import uuid
 
-from sqlalchemy import select, insert, update, case, exists
+from sqlalchemy import select, insert, update, delete, case, exists
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 
 from .accounts import AccessDenied, audit
 from .database import (users, repository_authorizations as authorizations,
     operation_controls as controls, research_jobs as jobs, run_quotas as quotas, records, system_controls, analysis_cache,
-    validation_jobs, model_assisted_jobs, model_job_requests, model_price_policies, model_egress_approvals)
+    validation_jobs, model_assisted_jobs, model_job_requests, model_price_policies,
+    model_egress_approvals, emergency_stop_locks)
 from .policy import PolicyDenied
 from .research import RepositoryGrant
 from .persistence import save_investigation
@@ -23,6 +24,17 @@ from .dependency_manifests import validate_paths
 
 class JobStopped(AccessDenied):
     pass
+
+
+def backfill_emergency_stop_locks(conn) -> None:
+    """Preserve a pre-upgrade global stop until every active owner clears it."""
+    stopped = conn.execute(select(system_controls.c.emergency_stopped).where(
+        system_controls.c.id == "global")).scalar_one_or_none()
+    if stopped:
+        for owner_id in conn.execute(select(users.c.id).where(
+                users.c.role == "owner", users.c.active.is_(True))).scalars():
+            conn.execute(insert(emergency_stop_locks).values(
+                owner_id=owner_id, created_at=int(time.time())))
 
 
 class ResearchQueue:
@@ -497,8 +509,24 @@ class ResearchQueue:
         if actor["role"] != "owner":
             raise AccessDenied("Global emergency controls require an owner")
         with self.engine.begin() as conn:
-            conn.execute(update(system_controls).where(system_controls.c.id == "global").values(emergency_stopped=stopped))
-            if not stopped:
+            if not conn.execute(select(users.c.id).where(
+                    users.c.id == actor['id'], users.c.role == 'owner',
+                    users.c.active.is_(True))).first():
+                raise AccessDenied("Active owner required")
+            if stopped:
+                conn.execute(self._insert(emergency_stop_locks).values(
+                    owner_id=actor['id'], created_at=int(time.time()))
+                    .on_conflict_do_nothing(index_elements=[emergency_stop_locks.c.owner_id]))
+            else:
+                removed = conn.execute(delete(emergency_stop_locks).where(
+                    emergency_stop_locks.c.owner_id == actor['id']))
+                if removed.rowcount != 1:
+                    raise AccessDenied("This owner has no active emergency stop")
+            remaining = conn.execute(select(emergency_stop_locks.c.owner_id).limit(1)).first()
+            conn.execute(update(system_controls).where(
+                system_controls.c.id == "global").values(
+                    emergency_stopped=remaining is not None))
+            if not stopped and remaining is None:
                 for table in self.all_job_tables:
                     conn.execute(update(table).where(table.c.state == "paused",
                         table.c.error_code.in_(['operations_paused', 'emergency_stop']),
@@ -507,4 +535,4 @@ class ResearchQueue:
                         exists(select(users.c.id).where(users.c.id == table.c.owner_id,
                             users.c.active.is_(True), users.c.role.in_(['owner', 'researcher'])))).values(
                         state="queued", available_at=int(time.time()), error_code=None))
-            audit(conn, actor["id"], "emergency_stop_enabled" if stopped else "emergency_stop_cleared", "global")
+            audit(conn, actor["id"], "emergency_stop_enabled" if stopped else "emergency_stop_cleared", actor['id'])

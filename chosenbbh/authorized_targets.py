@@ -12,7 +12,9 @@ from sqlalchemy.exc import IntegrityError
 
 from .accounts import AccessDenied
 from .database import (authorized_targets as targets,
-    owned_web_probe_schedules as schedules, users)
+    owned_web_probe_schedules as schedules, users,
+    owned_web_probe_jobs as probe_jobs,
+    owned_web_recheck_jobs as recheck_jobs)
 from .team_notifications import record as notify_team
 from .teams import team_owner_id
 
@@ -128,17 +130,40 @@ class AuthorizedTargets:
     def revoke(self, actor: dict, identifier: str) -> None:
         with self.engine.begin() as conn:
             self._owner(conn, actor)
+            target = conn.execute(select(targets.c.origin).where(
+                targets.c.id == identifier,
+                targets.c.owner_id == actor['id'],
+                targets.c.active.is_(True))).mappings().first()
+            if target is None:
+                raise AccessDenied("Active authorized target unavailable")
+            now = int(time.time())
             changed = conn.execute(update(targets).where(
                 targets.c.id == identifier,
                 targets.c.owner_id == actor["id"],
                 targets.c.active.is_(True)).values(
                     active=False, authorization_state="revoked",
-                    revoked_at=int(time.time()))).rowcount
+                    revoked_at=now)).rowcount
             if changed == 1:
                 conn.execute(update(schedules).where(
                     schedules.c.owner_id == actor["id"],
                     schedules.c.target_id == identifier,
                     schedules.c.enabled.is_(True)).values(enabled=False))
+                matching_probes = select(probe_jobs.c.id).where(
+                    probe_jobs.c.owner_id == actor['id'],
+                    probe_jobs.c.origin == target['origin'])
+                conn.execute(update(recheck_jobs).where(
+                    recheck_jobs.c.scan_job_id.in_(matching_probes),
+                    recheck_jobs.c.state.in_(['queued', 'running'])).values(
+                        state='cancelled', finished_at=now,
+                        lease_token=None, lease_until=None,
+                        error_code='authorization_revoked'))
+                conn.execute(update(probe_jobs).where(
+                    probe_jobs.c.owner_id == actor['id'],
+                    probe_jobs.c.origin == target['origin'],
+                    probe_jobs.c.state.in_(['queued', 'running'])).values(
+                        state='cancelled', finished_at=now,
+                        lease_token=None, lease_until=None,
+                        error_code='authorization_revoked'))
                 notify_team(conn, actor["id"], kind="target_revoked",
                     title="Target authorization revoked",
                     body="Testing and scheduled monitoring are disabled for this target.",

@@ -2,18 +2,25 @@ import asyncio
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from sqlalchemy import insert, select, update
 
 from chosenbbh.accounts import Accounts, AccessDenied
 from chosenbbh.api import create_api
-from chosenbbh.database import initialize_database, make_engine
+from chosenbbh.authorized_targets import AuthorizedTargets
+from chosenbbh.control import ControlStore
+from chosenbbh.database import (initialize_database, make_engine, users,
+    system_controls, emergency_stop_locks, owned_web_probe_jobs,
+    owned_web_recheck_jobs)
 from chosenbbh.http_limits import RequestBodyLimitMiddleware
-from chosenbbh.owned_web_probe_jobs import PROBE_LEASE_SECONDS
+from chosenbbh.jobs import ResearchQueue
+from chosenbbh.owned_web_probe import scan as web_scan
+from chosenbbh.owned_web_probe_jobs import PROBE_LEASE_SECONDS, OwnedWebProbeJobs
+from chosenbbh.owned_web_recheck import recheck as web_recheck
 from chosenbbh.owned_web_recheck_jobs import RECHECK_LEASE_SECONDS
 from chosenbbh.owned_web_reports import markdown
 from chosenbbh.source_security_scan import SourceSecurityFailed, _bandit, scan
@@ -126,13 +133,117 @@ class DaybreakSecurityFixTests(unittest.TestCase):
             "issue_text": "Possible hardcoded password: " + secret,
             "issue_severity": "LOW", "issue_confidence": "MEDIUM",
         }]}).encode()
-        completed = SimpleNamespace(returncode=1, stdout=output, stderr=b"")
-        with patch("chosenbbh.source_security_scan.subprocess.run",
-                   return_value=completed):
+        with patch("chosenbbh.source_security_scan._run_bandit",
+                   return_value=(1, output)):
             findings, status = _bandit({"sample.py": b"password = 'secret'\n"})
         self.assertEqual(status["status"], "completed")
         self.assertNotIn(secret, json.dumps(findings))
         self.assertIn("Bandit B105 reported", findings[0]["message"])
+
+    def test_source_line_hash_does_not_change_with_secret_literal(self):
+        from chosenbbh.source_security_scan import _fixed_checks
+        first = _fixed_checks({
+            'settings.py': b"api_key = 'predictable-secret-one'\n"})
+        second = _fixed_checks({
+            'settings.py': b"api_key = 'predictable-secret-two'\n"})
+        self.assertEqual(first[0]['evidence_sha256'], second[0]['evidence_sha256'])
+        self.assertEqual(first[0]['id'], second[0]['id'])
+
+    def test_each_owner_must_clear_its_own_global_stop(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            owners = [
+                {'id': '00000000-0000-0000-0000-000000000011', 'role': 'owner'},
+                {'id': '00000000-0000-0000-0000-000000000012', 'role': 'owner'},
+            ]
+            with engine.begin() as conn:
+                for actor in owners:
+                    conn.execute(insert(users).values(
+                        id=actor['id'], email=actor['id'] + '@example.test',
+                        password_hash='disabled-test-principal', role='owner', active=True))
+            queue = ResearchQueue(engine)
+            queue.emergency_stop(owners[0], True)
+            queue.emergency_stop(owners[1], True)
+            queue.emergency_stop(owners[0], False)
+            with engine.connect() as conn:
+                self.assertTrue(conn.execute(select(
+                    system_controls.c.emergency_stopped)).scalar_one())
+                self.assertEqual(conn.execute(select(
+                    emergency_stop_locks.c.owner_id)).scalars().all(),
+                    [owners[1]['id']])
+            queue.emergency_stop(owners[1], False)
+            with engine.connect() as conn:
+                self.assertFalse(conn.execute(select(
+                    system_controls.c.emergency_stopped)).scalar_one())
+            engine.dispose()
+
+    def test_record_grants_are_limited_to_exact_team_membership(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            first_id = accounts.bootstrap_owner(
+                'first@example.test', 'controlled-password')
+            second_id = accounts.bootstrap_owner(
+                'second@example.test', 'controlled-password')
+            first = {'id': first_id, 'email': 'first@example.test', 'role': 'owner'}
+            invitation = accounts.invite(first, 'member@example.test', 'researcher')
+            member_id = accounts.register(invitation, 'member@example.test',
+                                          'controlled-member-password')
+            store = ControlStore(engine)
+            record_id = store.record(
+                first_id, 'program', 'finding', {'title': 'bounded'})
+            store.grant(first, record_id, member_id)
+            with self.assertRaises(AccessDenied):
+                store.grant(first, record_id, second_id)
+            engine.dispose()
+
+    def test_revoking_target_cancels_jobs_and_request_callbacks(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            owner_id = '00000000-0000-0000-0000-000000000011'
+            owner = {'id': owner_id, 'role': 'owner'}
+            with engine.begin() as conn:
+                conn.execute(insert(users).values(id=owner_id,
+                    email='owner@example.test', password_hash='disabled',
+                    role='owner', active=True))
+            targets = AuthorizedTargets(engine)
+            target = targets.create_private(owner, label='fixture',
+                origin='http://127.0.0.1:9',
+                authorization_reference='owned fixture')
+            job_id = OwnedWebProbeJobs(engine).enqueue(owner, target['id'])
+            with engine.begin() as conn:
+                conn.execute(update(owned_web_probe_jobs).where(
+                    owned_web_probe_jobs.c.id == job_id).values(
+                    state='running', lease_token='x', lease_until=9999999999))
+                conn.execute(insert(owned_web_recheck_jobs).values(
+                    scan_job_id=job_id, state='queued', attempts=0, created_at=1))
+            targets.revoke(owner, target['id'])
+            with engine.connect() as conn:
+                self.assertEqual(conn.execute(select(
+                    owned_web_probe_jobs.c.state).where(
+                    owned_web_probe_jobs.c.id == job_id)).scalar_one(), 'cancelled')
+                self.assertEqual(conn.execute(select(
+                    owned_web_recheck_jobs.c.state).where(
+                    owned_web_recheck_jobs.c.scan_job_id == job_id)).scalar_one(),
+                    'cancelled')
+            with self.assertRaises(PermissionError):
+                web_scan('http://127.0.0.1:9',
+                    allowed_origin='http://127.0.0.1:9',
+                    authorization_check=lambda: False)
+            with self.assertRaises(PermissionError):
+                web_recheck('http://127.0.0.1:9', {
+                    'origin': 'http://127.0.0.1:9', 'findings': []},
+                    allowed_origin='http://127.0.0.1:9',
+                    authorization_check=lambda: False)
+            engine.dispose()
+
+    def test_bandit_uses_files_and_source_workers_have_memory_limits(self):
+        root = Path(__file__).resolve().parents[1]
+        scanner = (root / 'chosenbbh/source_security_scan.py').read_text()
+        compose = (root / 'deployment/compose.standalone.yml').read_text()
+        self.assertIn('tempfile.TemporaryFile()', scanner)
+        self.assertNotIn('stdout=subprocess.PIPE', scanner)
+        self.assertGreaterEqual(compose.count('mem_limit: 1g'), 2)
 
     def test_directory_swap_cannot_escape_authorized_source_root(self):
         with TemporaryDirectory() as directory:

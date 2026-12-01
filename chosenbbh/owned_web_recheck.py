@@ -22,7 +22,8 @@ _PARAMETER_CASES = {
 _SUPPORTED_CASES = _PARAMETER_CASES | {"possible_information_disclosure"}
 
 
-def recheck(origin: str, scan_result: dict, *, allowed_origin: str) -> dict:
+def recheck(origin: str, scan_result: dict, *, allowed_origin: str,
+            authorization_check=None) -> dict:
     parsed = urlsplit(origin)
     if (origin != allowed_origin or parsed.scheme not in {"http", "https"}
             or not parsed.hostname
@@ -36,6 +37,8 @@ def recheck(origin: str, scan_result: dict, *, allowed_origin: str) -> dict:
 
     def get(path, parameter=None, value=None):
         nonlocal count
+        if authorization_check is not None and not authorization_check():
+            raise PermissionError("Target authorization was revoked")
         if count >= 40:
             raise ValueError("Recheck request budget exhausted")
         count += 1

@@ -77,13 +77,29 @@ class OwnedWebRecheckJobs:
             if changed != 1:
                 return False
         try:
-            result = recheck(origin, row["result"], allowed_origin=origin)
+            def still_authorized():
+                with self.engine.connect() as check:
+                    return check.execute(select(targets.c.id).where(
+                        targets.c.owner_id == row['owner_id'],
+                        targets.c.origin == origin,
+                        targets.c.active.is_(True),
+                        targets.c.execution_supported.is_(True),
+                        targets.c.authorization_state == 'owner_attested')).first() is not None
+            result = recheck(origin, row["result"], allowed_origin=origin,
+                             authorization_check=still_authorized)
             if len(json.dumps(result).encode("utf-8")) > 64_000:
                 raise ValueError("Recheck result exceeds storage limit")
             state, error = "succeeded", None
         except Exception:
             result, state, error = None, "failed", "recheck_failed"
         with self.engine.begin() as conn:
+            active = conn.execute(select(targets.c.id).where(
+                targets.c.owner_id == row['owner_id'],
+                targets.c.origin == origin, targets.c.active.is_(True),
+                targets.c.execution_supported.is_(True),
+                targets.c.authorization_state == 'owner_attested')).first()
+            if active is None:
+                result, state, error = None, 'cancelled', 'authorization_revoked'
             changed = conn.execute(update(jobs).where(jobs.c.scan_job_id == identifier,
                 jobs.c.state == "running", jobs.c.lease_token == token,
                 jobs.c.lease_until > int(time.time())).values(

@@ -208,7 +208,10 @@ def _manifest_sha256(captured: dict[str, bytes]) -> str:
 
 def _finding(rule: str, category: str, path: str, line: int,
              message: str, evidence: bytes, *, tool: str = "chosenbbh-fixed") -> dict:
-    evidence_sha = hashlib.sha256(evidence).hexdigest()
+    # Keep identifiers stable for the independent rerun without exposing an
+    # offline-verifiable digest of a potentially secret source line.
+    evidence_sha = hashlib.sha256(
+        f"{tool}\0{rule}\0{path}\0{line}".encode()).hexdigest()
     identity = hashlib.sha256(
         f"{tool}\0{rule}\0{path}\0{line}\0{evidence_sha}".encode()).hexdigest()
     return {"id": identity, "tool": tool, "category": category,
@@ -341,6 +344,23 @@ def _fixed_checks(captured: dict[str, bytes]) -> list[dict]:
     return findings
 
 
+def _run_bandit(workspace: Path) -> tuple[int, bytes]:
+    """Run Bandit with output on bounded container storage, never in RAM pipes."""
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        completed = subprocess.run(
+            [sys.executable, "-I", "-m", "bandit", "-r", ".", "-f", "json", "-q"],
+            cwd=workspace, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+                                "PYTHONDONTWRITEBYTECODE": "1"},
+            stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+            timeout=120, check=False)
+        stdout_size = stdout.tell()
+        stderr_size = stderr.tell()
+        if stdout_size > MAX_BANDIT_OUTPUT or stderr_size > MAX_BANDIT_OUTPUT:
+            raise SourceSecurityFailed("Bandit output exceeded its storage limit")
+        stdout.seek(0)
+        return completed.returncode, stdout.read(MAX_BANDIT_OUTPUT + 1)
+
+
 def _bandit(captured: dict[str, bytes]) -> tuple[list[dict], dict]:
     python_files = {name: data for name, data in captured.items()
                     if name.endswith(".py")}
@@ -353,19 +373,13 @@ def _bandit(captured: dict[str, bytes]) -> tuple[list[dict], dict]:
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(data)
         try:
-            completed = subprocess.run(
-                [sys.executable, "-I", "-m", "bandit", "-r", ".", "-f", "json", "-q"],
-                cwd=workspace, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
-                                    "PYTHONDONTWRITEBYTECODE": "1"},
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, timeout=120, check=False)
-        except (OSError, subprocess.TimeoutExpired):
+            returncode, output = _run_bandit(workspace)
+        except (OSError, subprocess.TimeoutExpired, SourceSecurityFailed):
             return [], {"status": "failed", "files": len(python_files)}
-        if (completed.returncode not in {0, 1}
-                or len(completed.stdout) > MAX_BANDIT_OUTPUT):
+        if returncode not in {0, 1} or len(output) > MAX_BANDIT_OUTPUT:
             return [], {"status": "failed", "files": len(python_files)}
         try:
-            report = json.loads(completed.stdout.decode("utf-8"))
+            report = json.loads(output.decode("utf-8"))
         except (UnicodeError, ValueError, RecursionError):
             return [], {"status": "failed", "files": len(python_files)}
         rows = report.get("results") if isinstance(report, dict) else None

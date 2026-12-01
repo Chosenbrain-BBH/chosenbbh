@@ -64,6 +64,7 @@ REVISIONS[75] = ('team_notifications', 'team_notification_reads')
 REVISIONS[76] = ('source_projects', 'source_security_jobs',
     'source_security_recheck_jobs')
 REVISIONS[77] = ('team_memberships',)
+REVISIONS[78] = ('emergency_stop_locks',)
 
 
 def verify_table(conn, table, *, reflection=None):
@@ -128,6 +129,11 @@ def upgrade(engine):
             if version == 77:
                 from .teams import backfill_memberships
                 backfill_memberships(conn)
+            if version == 78:
+                from .jobs import backfill_emergency_stop_locks
+                backfill_emergency_stop_locks(conn)
+                from .control import remove_cross_team_grants
+                remove_cross_team_grants(conn)
             conn.execute(insert(schema_revisions).values(version=version, applied_at=int(time.time())))
             if version == 3:
                 conn.execute(insert(system_controls).values(id="global", emergency_stopped=False))
