@@ -46,6 +46,7 @@ if [[ ! "$http_port" =~ ^[0-9]+$ || ! "$https_port" =~ ^[0-9]+$ ]] \
   exit 2
 fi
 command -v docker >/dev/null || { echo "Docker is required" >&2; exit 1; }
+command -v base64 >/dev/null || { echo "The base64 utility is required" >&2; exit 1; }
 docker compose version >/dev/null || { echo "Docker Compose is required" >&2; exit 1; }
 docker info >/dev/null || { echo "The Docker service is not running" >&2; exit 1; }
 
@@ -65,7 +66,47 @@ compose() {
   docker compose --project-name chosenbbh --env-file "$compose_env" -f "$compose_file" "$@"
 }
 
+new_mfa_key() {
+  dd if=/dev/urandom bs=32 count=1 2>/dev/null \
+    | base64 | tr -d '\r\n' | tr '/+' '_-'
+}
+
+ensure_mfa_config() {
+  [[ -f "$app_env" && ! -L "$app_env" ]] || {
+    echo "The private application configuration is missing or unsafe" >&2
+    exit 1
+  }
+  local temporary line require_written=false key_present=false mfa_key
+  temporary="$(mktemp "$private/.application.env.XXXXXX")"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      CHOSENBBH_REQUIRE_MFA=*)
+        if [[ "$require_written" == false ]]; then
+          printf '%s\n' 'CHOSENBBH_REQUIRE_MFA=true' >> "$temporary"
+          require_written=true
+        fi
+        ;;
+      CHOSENBBH_MFA_ENCRYPTION_KEY=*|CHOSENBBH_MFA_ENCRYPTION_KEYS=*)
+        printf '%s\n' "$line" >> "$temporary"
+        key_present=true
+        ;;
+      *) printf '%s\n' "$line" >> "$temporary" ;;
+    esac
+  done < "$app_env"
+  if [[ "$require_written" == false ]]; then
+    printf '%s\n' 'CHOSENBBH_REQUIRE_MFA=true' >> "$temporary"
+  fi
+  if [[ "$key_present" == false ]]; then
+    mfa_key="$(new_mfa_key)"
+    printf 'CHOSENBBH_MFA_ENCRYPTION_KEY=%s\n' "$mfa_key" >> "$temporary"
+    unset mfa_key
+  fi
+  chmod 600 "$temporary"
+  mv -f -- "$temporary" "$app_env"
+}
+
 if [[ -f "$complete" ]]; then
+  ensure_mfa_config
   compose up -d --build database api research-worker owned-web-probe-worker owned-web-recheck-worker source-security-worker source-security-recheck-worker scheduler caddy
   echo "ChosenBBH is running at https://$domain/app"
   exit 0
@@ -81,19 +122,22 @@ if [[ "$owner_password" != "$owner_password_confirmation" || ${#owner_password} 
 fi
 
 postgres_password="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+mfa_key="$(new_mfa_key)"
 printf '%s\n' "$postgres_password" > "$postgres_password_file"
 printf '%s\n' "$owner_password" > "$owner_password_file"
 unset owner_password owner_password_confirmation
 
 cat > "$app_env" <<EOF
 CHOSENBBH_ENV=production
-CHOSENBBH_REQUIRE_MFA=false
+CHOSENBBH_REQUIRE_MFA=true
+CHOSENBBH_MFA_ENCRYPTION_KEY=$mfa_key
 CHOSENBBH_DATABASE_HOST=database
 CHOSENBBH_DATABASE_PORT=5432
 CHOSENBBH_DATABASE_USER=chosenbbh
 CHOSENBBH_DATABASE_NAME=chosenbbh
 CHOSENBBH_DATABASE_PASSWORD_FILE=/run/secrets/postgres_password
 EOF
+unset mfa_key
 
 cat > "$compose_env" <<EOF
 CHOSENBBH_HOME=$home

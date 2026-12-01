@@ -5,10 +5,9 @@ from __future__ import annotations
 from html.parser import HTMLParser
 import json
 import re
-import time
-from urllib.error import HTTPError, URLError
+from urllib.error import URLError
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from .bounded_http import request as bounded_request
 
 
 class _Links(HTMLParser):
@@ -24,26 +23,7 @@ class _Links(HTMLParser):
                 self.urls.append(value)
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, request, fp, code, msg, headers, newurl):
-        return None
-
-
 REQUEST_DEADLINE_SECONDS = 5
-
-
-def _read_bounded(response, deadline, limit=65536):
-    body = bytearray()
-    while len(body) <= limit:
-        if time.monotonic() >= deadline:
-            raise TimeoutError("Owned web response deadline exceeded")
-        chunk = response.read1(min(8192, limit + 1 - len(body)))
-        if time.monotonic() > deadline:
-            raise TimeoutError("Owned web response deadline exceeded")
-        if not chunk:
-            break
-        body.extend(chunk)
-    return bytes(body)
 
 
 def scan(origin: str, *, allowed_origin: str, max_requests: int = 40,
@@ -56,7 +36,6 @@ def scan(origin: str, *, allowed_origin: str, max_requests: int = 40,
             or not 1 <= max_requests <= 100):
         raise ValueError("Exact HTTP fixture origin and finite request budget required")
     root = f"{parsed.scheme}://{parsed.netloc}"
-    opener = build_opener(_NoRedirect())
     observations = []
     findings = []
     count = 0
@@ -71,16 +50,11 @@ def scan(origin: str, *, allowed_origin: str, max_requests: int = 40,
         if count >= max_requests:
             return None
         count += 1
-        request = Request(urlunsplit(target), headers={"User-Agent": "ChosenBBH-OwnedFixture/1"})
-        deadline = time.monotonic() + REQUEST_DEADLINE_SECONDS
         try:
-            with opener.open(request, timeout=REQUEST_DEADLINE_SECONDS) as response:
-                status = response.status
-                headers = dict(response.headers)
-                body = _read_bounded(response, deadline)
-        except HTTPError as exc:
-            status, headers = exc.code, dict(exc.headers)
-            body = _read_bounded(exc, deadline)
+            status, headers, body = bounded_request(urlunsplit(target),
+                user_agent="ChosenBBH-OwnedFixture/1",
+                deadline_seconds=REQUEST_DEADLINE_SECONDS,
+                authorization_check=authorization_check)
         except (URLError, TimeoutError, OSError) as exc:
             observations.append({"path": target.path, "error": type(exc).__name__})
             return None

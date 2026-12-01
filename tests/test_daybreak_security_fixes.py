@@ -3,7 +3,10 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import socketserver
 from tempfile import TemporaryDirectory
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -360,22 +363,50 @@ class DaybreakSecurityFixTests(unittest.TestCase):
             self.assertEqual(tuple(row), ('cancelled', 'emergency_stop'))
             engine.dispose()
 
-    def test_owned_web_reads_enforce_cumulative_deadline(self):
-        from chosenbbh.owned_web_probe import _read_bounded as probe_read
-        from chosenbbh.owned_web_recheck import _read_bounded as recheck_read
+    def test_owned_web_request_deadline_includes_response_headers(self):
+        from chosenbbh.bounded_http import request
 
-        class Drip:
-            def read1(self, size):
-                return b'x'
+        class SlowHeader(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.recv(4096)
+                self.request.sendall(b'HTTP/1.1 200 OK\r\nX-Slow: ')
+                for _ in range(30):
+                    try:
+                        self.request.sendall(b'x')
+                    except OSError:
+                        break
+                    time.sleep(0.05)
 
-        with patch('chosenbbh.owned_web_probe.time.monotonic',
-                   side_effect=[0, 6]):
+        server = socketserver.ThreadingTCPServer(('127.0.0.1', 0), SlowHeader)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        started = time.monotonic()
+        try:
             with self.assertRaises(TimeoutError):
-                probe_read(Drip(), 5)
-        with patch('chosenbbh.owned_web_recheck.time.monotonic',
-                   side_effect=[0, 6]):
-            with self.assertRaises(TimeoutError):
-                recheck_read(Drip(), 5)
+                request('http://127.0.0.1:' + str(server.server_address[1]),
+                    user_agent='ChosenBBH-Test/1', deadline_seconds=0.2)
+            self.assertLess(time.monotonic() - started, 1.5)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(1)
+
+    def test_production_installer_and_server_require_mfa(self):
+        from chosenbbh.server import create_app
+
+        root = Path(__file__).resolve().parents[1]
+        installer = (root / 'install.sh').read_text()
+        self.assertIn('CHOSENBBH_REQUIRE_MFA=true', installer)
+        self.assertNotIn('CHOSENBBH_REQUIRE_MFA=false', installer)
+        self.assertIn('CHOSENBBH_MFA_ENCRYPTION_KEY=$mfa_key', installer)
+        with patch.dict(os.environ, {
+                'CHOSENBBH_DATABASE_URL': 'postgresql://unused',
+                'CHOSENBBH_ENV': 'production',
+                'CHOSENBBH_REQUIRE_MFA': 'false'}, clear=True):
+            with self.assertRaisesRegex(RuntimeError,
+                                        'Production requires multi-factor'):
+                create_app()
 
     def test_semgrep_capture_rejects_parent_directory_swap(self):
         from chosenbbh.tool_adapters.general_semgrep_runtime import (

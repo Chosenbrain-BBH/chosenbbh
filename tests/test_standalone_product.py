@@ -74,6 +74,8 @@ class StandaloneProductTests(unittest.TestCase):
         self.assertNotIn("version 0", installer.lower())
         self.assertIn("CHOSENBBH_HTTP_PORT=$http_port", installer)
         self.assertIn("CHOSENBBH_HTTPS_PORT=$https_port", installer)
+        self.assertIn("CHOSENBBH_REQUIRE_MFA=true", installer)
+        self.assertIn("CHOSENBBH_MFA_ENCRYPTION_KEY=$mfa_key", installer)
 
     def test_bootstrap_is_a_syntax_checked_one_command_entrypoint(self):
         bootstrap = ROOT / "bootstrap.sh"

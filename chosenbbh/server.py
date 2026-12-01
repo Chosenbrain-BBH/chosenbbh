@@ -289,9 +289,12 @@ def create_app(*, scanner_report_review_service=None,
     if database_url.startswith("sqlite:") and not development:
         raise RuntimeError("SQLite is permitted only in explicit development mode")
     mfa_key = mfa_keys_from_environment(os.environ)
-    mfa_setting = os.environ.get('CHOSENBBH_REQUIRE_MFA', 'false')
+    mfa_setting = os.environ.get(
+        'CHOSENBBH_REQUIRE_MFA', 'false' if development else 'true')
     if mfa_setting not in {'true', 'false'}:
         raise RuntimeError('CHOSENBBH_REQUIRE_MFA must be true or false')
+    if not development and mfa_setting != 'true':
+        raise RuntimeError('Production requires multi-factor authentication')
     require_mfa = mfa_setting == 'true'
     preview_setting = os.environ.get('CHOSENBBH_PRIVATE_DASHBOARD_PREVIEW', 'false')
     if preview_setting not in {'true', 'false'}:
