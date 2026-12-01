@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -18,11 +19,13 @@ from chosenbbh.database import (initialize_database, make_engine, users,
     owned_web_recheck_jobs)
 from chosenbbh.http_limits import RequestBodyLimitMiddleware
 from chosenbbh.jobs import ResearchQueue
+from chosenbbh.research import RepositoryGrant
 from chosenbbh.owned_web_probe import scan as web_scan
 from chosenbbh.owned_web_probe_jobs import PROBE_LEASE_SECONDS, OwnedWebProbeJobs
 from chosenbbh.owned_web_recheck import recheck as web_recheck
 from chosenbbh.owned_web_recheck_jobs import RECHECK_LEASE_SECONDS
 from chosenbbh.owned_web_reports import markdown
+from chosenbbh.spending import Spending
 from chosenbbh.source_security_scan import SourceSecurityFailed, _bandit, scan
 from chosenbbh.teams import Teams
 
@@ -281,6 +284,127 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                 with self.assertRaises(GeneralSemgrepFailed):
                     semgrep_capture(root, None)
 
+    def test_spending_and_repository_authority_stay_inside_active_team(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            first_id = accounts.bootstrap_owner(
+                'first@example.test', 'controlled-password')
+            second_id = accounts.bootstrap_owner(
+                'second@example.test', 'controlled-password')
+            first = {'id': first_id, 'email': 'first@example.test', 'role': 'owner'}
+            invitation = accounts.invite(first, 'member@example.test', 'researcher')
+            member_id = accounts.register(invitation, 'member@example.test',
+                                          'controlled-member-password')
+            spending = Spending(engine)
+            expiry = datetime.now(timezone.utc) + timedelta(days=1)
+            spending.approve(first_id, member_id, program_id='owned-program',
+                provider='local', model='bounded', policy_reference='approved',
+                limit_microunits=1000, expires_at=expiry, request_key='team-budget')
+            with self.assertRaises(AccessDenied):
+                spending.approve(first_id, second_id, program_id='other-team',
+                    provider='local', model='bounded', policy_reference='denied',
+                    limit_microunits=1000, expires_at=expiry,
+                    request_key='cross-team-budget')
+
+            project = root / 'project'
+            project.mkdir()
+            (project / 'app.py').write_text('print("bounded")\n')
+            queue = ResearchQueue(engine)
+            authorization_id = queue.approve_repository(first_id,
+                RepositoryGrant(owner_id=first_id, program_id='owned-program',
+                    root=project, policy_reference='owner approved source',
+                    expires_at=expiry, approved=True))
+            with engine.begin() as conn:
+                conn.execute(update(users).where(users.c.id == first_id).values(
+                    active=False))
+            with self.assertRaises(AccessDenied):
+                queue.enqueue(first, authorization_id, 'inactive-authority')
+            engine.dispose()
+
+    def test_web_probe_stops_when_emergency_state_changes_mid_run(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            owner_id = '00000000-0000-0000-0000-000000000011'
+            owner = {'id': owner_id, 'role': 'owner'}
+            with engine.begin() as conn:
+                conn.execute(insert(users).values(id=owner_id,
+                    email='owner@example.test', password_hash='disabled',
+                    role='owner', active=True))
+            target_store = AuthorizedTargets(engine)
+            target = target_store.create_private(owner, label='fixture',
+                origin='http://127.0.0.1:9',
+                authorization_reference='owned fixture')
+            worker = OwnedWebProbeJobs(engine)
+            job_id = worker.enqueue(owner, target['id'])
+
+            def stop_during_scan(*args, authorization_check=None, **kwargs):
+                self.assertTrue(authorization_check())
+                with engine.begin() as conn:
+                    conn.execute(update(system_controls).where(
+                        system_controls.c.id == 'global').values(
+                        emergency_stopped=True))
+                self.assertFalse(authorization_check())
+                raise PermissionError('stopped')
+
+            with patch('chosenbbh.owned_web_probe_jobs.scan',
+                       side_effect=stop_during_scan), patch(
+                       'chosenbbh.owned_web_probe_jobs.nuclei_enabled',
+                       return_value=False):
+                self.assertTrue(worker.run_once())
+            with engine.connect() as conn:
+                row = conn.execute(select(owned_web_probe_jobs.c.state,
+                    owned_web_probe_jobs.c.error_code).where(
+                    owned_web_probe_jobs.c.id == job_id)).one()
+            self.assertEqual(tuple(row), ('cancelled', 'emergency_stop'))
+            engine.dispose()
+
+    def test_owned_web_reads_enforce_cumulative_deadline(self):
+        from chosenbbh.owned_web_probe import _read_bounded as probe_read
+        from chosenbbh.owned_web_recheck import _read_bounded as recheck_read
+
+        class Drip:
+            def read1(self, size):
+                return b'x'
+
+        with patch('chosenbbh.owned_web_probe.time.monotonic',
+                   side_effect=[0, 6]):
+            with self.assertRaises(TimeoutError):
+                probe_read(Drip(), 5)
+        with patch('chosenbbh.owned_web_recheck.time.monotonic',
+                   side_effect=[0, 6]):
+            with self.assertRaises(TimeoutError):
+                recheck_read(Drip(), 5)
+
+    def test_semgrep_capture_rejects_parent_directory_swap(self):
+        from chosenbbh.tool_adapters.general_semgrep_runtime import (
+            _capture as semgrep_capture, GeneralSemgrepFailed)
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / 'root'
+            child = root / 'child'
+            outside = base / 'outside'
+            child.mkdir(parents=True)
+            outside.mkdir()
+            (child / 'safe.py').write_text('print("safe")\n')
+            (outside / 'secret.py').write_text('print("outside")\n')
+            original_open = os.open
+            swapped = False
+
+            def racing_open(path, flags, *args, **kwargs):
+                nonlocal swapped
+                if path == 'child' and kwargs.get('dir_fd') is not None and not swapped:
+                    swapped = True
+                    child.rename(root / 'old-child')
+                    child.symlink_to(outside, target_is_directory=True)
+                return original_open(path, flags, *args, **kwargs)
+
+            with patch('chosenbbh.tool_adapters.general_semgrep_runtime.os.open',
+                       side_effect=racing_open):
+                with self.assertRaises(GeneralSemgrepFailed):
+                    semgrep_capture(root, None)
+
     def test_directory_swap_cannot_escape_authorized_source_root(self):
         with TemporaryDirectory() as directory:
             root = Path(directory) / "research"
@@ -338,6 +462,9 @@ class DaybreakSecurityFixTests(unittest.TestCase):
         self.assertIn("--ref must be the immutable 40-character release commit",
                       bootstrap)
         self.assertNotIn("CHOSENBBH_REPOSITORY_REF:-main", bootstrap)
+        self.assertIn('secure_directory "$source_root/releases"', bootstrap)
+        self.assertIn('mv -- "$release" "$previous"', bootstrap)
+        self.assertIn('mv -- "$temporary" "$release"', bootstrap)
 
 
 if __name__ == "__main__":

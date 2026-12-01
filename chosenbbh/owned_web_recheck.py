@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
@@ -11,6 +12,23 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, msg, headers, newurl):
         return None
+
+
+REQUEST_DEADLINE_SECONDS = 5
+
+
+def _read_bounded(response, deadline, limit=65536):
+    body = bytearray()
+    while len(body) <= limit:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Owned web response deadline exceeded")
+        chunk = response.read1(min(8192, limit + 1 - len(body)))
+        if time.monotonic() > deadline:
+            raise TimeoutError("Owned web response deadline exceeded")
+        if not chunk:
+            break
+        body.extend(chunk)
+    return bytes(body)
 
 
 _PARAMETER_CASES = {
@@ -46,11 +64,14 @@ def recheck(origin: str, scan_result: dict, *, allowed_origin: str,
         if parameter is not None:
             target += "?" + urlencode({parameter: value})
         request = Request(target, headers={"User-Agent": "ChosenBBH-PrivateRecheck/1"})
+        deadline = time.monotonic() + REQUEST_DEADLINE_SECONDS
         try:
-            with opener.open(request, timeout=5) as response:
-                return response.status, response.headers.get("Content-Type", ""), response.read(65537)
+            with opener.open(request, timeout=REQUEST_DEADLINE_SECONDS) as response:
+                return (response.status, response.headers.get("Content-Type", ""),
+                        _read_bounded(response, deadline))
         except HTTPError as error:
-            return error.code, error.headers.get("Content-Type", ""), error.read(65537)
+            return (error.code, error.headers.get("Content-Type", ""),
+                    _read_bounded(error, deadline))
 
     service_response = get("/")
     service = {

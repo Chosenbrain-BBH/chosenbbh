@@ -51,6 +51,10 @@ for path in "$source_root" "$runtime_home"; do
     echo "Installation paths must be specific absolute directories" >&2
     exit 2
   fi
+  if [[ -L "$path" ]]; then
+    echo "Installation paths must not be symbolic links" >&2
+    exit 2
+  fi
 done
 if [[ -z "$repository" || "$repository" == -* || "$repository" =~ [[:space:]] ]]; then
   echo "--repository must be a nonempty Git URL without whitespace" >&2
@@ -68,6 +72,25 @@ docker info >/dev/null || { echo "The Docker service is not running" >&2; exit 1
 
 umask 077
 mkdir -p "$source_root/releases"
+
+secure_directory() {
+  local path="$1" owner mode details
+  if details="$(stat -c '%u %a' "$path" 2>/dev/null)"; then
+    read -r owner mode <<<"$details"
+  elif details="$(stat -f '%u %Lp' "$path" 2>/dev/null)"; then
+    read -r owner mode <<<"$details"
+  else
+    echo "Cannot verify installation directory ownership: $path" >&2
+    exit 1
+  fi
+  if [[ "$owner" != "$(id -u)" ]] || (( (8#$mode & 0022) != 0 )); then
+    echo "Installation directory must be owned by the current user and not group/world writable: $path" >&2
+    exit 1
+  fi
+}
+
+secure_directory "$source_root"
+secure_directory "$source_root/releases"
 temporary="$source_root/releases/.incoming-$$"
 cleanup() { rm -rf -- "$temporary"; }
 trap cleanup EXIT
@@ -82,12 +105,20 @@ if [[ "$commit" != "$ref" ]]; then
   exit 1
 fi
 release="$source_root/releases/$commit"
-if [[ -e "$release" && ! -d "$release/.git" ]]; then
-  echo "Existing release path is not a Git checkout: $release" >&2
-  exit 1
-fi
-if [[ ! -e "$release" ]]; then
-  mv "$temporary" "$release"
+if [[ -e "$release" || -L "$release" ]]; then
+  if [[ -L "$release" || ! -d "$release" ]]; then
+    echo "Existing release path is not a replaceable directory: $release" >&2
+    exit 1
+  fi
+  previous="$source_root/releases/.replaced-$commit-$$"
+  mv -- "$release" "$previous"
+  if ! mv -- "$temporary" "$release"; then
+    mv -- "$previous" "$release"
+    exit 1
+  fi
+  rm -rf -- "$previous"
+else
+  mv -- "$temporary" "$release"
 fi
 trap - EXIT
 rm -rf -- "$temporary"

@@ -227,23 +227,45 @@ def _root(path: Path) -> Path:
     return path
 
 
-def _read_exact(path: Path, limit: int) -> bytes:
-    """Read a regular, single-link file without following the final symlink."""
+def _open_root(path: Path) -> int:
     try:
         before = path.lstat()
+        if not stat.S_ISDIR(before.st_mode):
+            raise GeneralSemgrepFailed("Local source directory unavailable")
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY
+            | os.O_NOFOLLOW | os.O_CLOEXEC)
+        opened = os.fstat(descriptor)
+        current = path.lstat()
+        if ((opened.st_dev, opened.st_ino, opened.st_mode)
+                != (before.st_dev, before.st_ino, before.st_mode)
+                or (current.st_dev, current.st_ino, current.st_mode)
+                != (before.st_dev, before.st_ino, before.st_mode)):
+            os.close(descriptor)
+            raise GeneralSemgrepFailed("Local source directory changed during capture")
+        return descriptor
+    except OSError as exc:
+        raise GeneralSemgrepFailed("Local source directory unavailable") from exc
+
+
+def _read_exact(directory: int, name: str, before: os.stat_result,
+                limit: int) -> bytes:
+    """Read a descriptor-relative regular file without following aliases."""
+    try:
         if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
                 or before.st_size < 0 or before.st_size > limit):
             raise GeneralSemgrepFailed("Local source type, alias, or size denied")
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            | os.O_CLOEXEC, dir_fd=directory)
         with os.fdopen(fd, "rb") as stream:
             opened = os.fstat(stream.fileno())
             if _marker(opened) != _marker(before):
                 raise GeneralSemgrepFailed("Local source changed during capture")
             data = stream.read(limit + 1)
             after = os.fstat(stream.fileno())
+        current = os.stat(name, dir_fd=directory, follow_symlinks=False)
         if (len(data) > limit or len(data) != before.st_size
                 or _marker(after) != _marker(before)
-                or _marker(path.lstat()) != _marker(before)):
+                or _marker(current) != _marker(before)):
             raise GeneralSemgrepFailed("Local source changed during capture")
         return data
     except OSError as exc:
@@ -257,10 +279,11 @@ def _capture(root: Path, cancellation_check) -> dict[str, bytes]:
     supported_total = 0
     entries_seen = 0
 
-    def walk(directory: Path, prefix: tuple[str, ...]) -> None:
+    def walk(directory: int, prefix: tuple[str, ...]) -> None:
         nonlocal total, supported_total, entries_seen
         if len(prefix) > 12:
             raise GeneralSemgrepFailed("Local source directory depth exceeded")
+        before_directory = _marker(os.fstat(directory))
         try:
             entries = os.scandir(directory)
         except OSError as exc:
@@ -287,7 +310,23 @@ def _capture(root: Path, cancellation_check) -> dict[str, bytes]:
                     raise GeneralSemgrepFailed("Local source symlink denied")
                 if stat.S_ISDIR(info.st_mode):
                     if entry.name not in _EXCLUDED_DIRECTORIES:
-                        walk(Path(entry.path), parts)
+                        try:
+                            child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY
+                                | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                dir_fd=directory)
+                            opened = os.fstat(child)
+                            if ((opened.st_dev, opened.st_ino, opened.st_mode)
+                                    != (info.st_dev, info.st_ino, info.st_mode)):
+                                raise GeneralSemgrepFailed(
+                                    "Local source directory changed during capture")
+                            walk(child, parts)
+                        except OSError as exc:
+                            raise GeneralSemgrepFailed(
+                                "Local source directory unavailable") from exc
+                        finally:
+                            if 'child' in locals():
+                                os.close(child)
+                                del child
                     continue
                 if not stat.S_ISREG(info.st_mode):
                     raise GeneralSemgrepFailed("Special local source entry denied")
@@ -299,19 +338,19 @@ def _capture(root: Path, cancellation_check) -> dict[str, bytes]:
                 if (total + info.st_size > MAX_CAPTURE_BYTES
                         or (supported and supported_total + info.st_size > MAX_SOURCE_BYTES)):
                     raise GeneralSemgrepFailed("Local source byte limit exceeded")
-                path = Path(entry.path)
-                try:
-                    if path.resolve(strict=True) != path:
-                        raise GeneralSemgrepFailed("Local source path alias denied")
-                except OSError as exc:
-                    raise GeneralSemgrepFailed("Local source path unavailable") from exc
-                data = _read_exact(path, MAX_FILE_BYTES)
+                data = _read_exact(directory, entry.name, info, MAX_FILE_BYTES)
                 captured[relative] = data
                 total += len(data)
                 if supported:
                     supported_total += len(data)
+        if _marker(os.fstat(directory)) != before_directory:
+            raise GeneralSemgrepFailed("Local source directory changed during capture")
 
-    walk(root, ())
+    descriptor = _open_root(root)
+    try:
+        walk(descriptor, ())
+    finally:
+        os.close(descriptor)
     if not captured:
         raise GeneralSemgrepFailed("Local source tree is empty")
     return captured

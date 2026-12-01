@@ -13,7 +13,7 @@ from .accounts import AccessDenied, audit
 from .database import (users, repository_authorizations as authorizations,
     operation_controls as controls, research_jobs as jobs, run_quotas as quotas, records, system_controls, analysis_cache,
     validation_jobs, model_assisted_jobs, model_job_requests, model_price_policies,
-    model_egress_approvals, emergency_stop_locks)
+    model_egress_approvals, emergency_stop_locks, team_memberships)
 from .policy import PolicyDenied
 from .research import RepositoryGrant
 from .persistence import save_investigation
@@ -48,6 +48,22 @@ class ResearchQueue:
     def _insert(self, table):
         return (postgres_insert if self.engine.dialect.name == "postgresql" else sqlite_insert)(table)
 
+    @staticmethod
+    def _active_authority(conn, policy):
+        approved_by = policy['approved_by']
+        owner_id = policy['owner_id']
+        approver = conn.execute(select(users.c.id).where(
+            users.c.id == approved_by, users.c.active.is_(True),
+            users.c.role == 'owner')).first()
+        if not approver:
+            return False
+        if owner_id == approved_by:
+            return True
+        return conn.execute(select(team_memberships.c.user_id).where(
+            team_memberships.c.owner_id == approved_by,
+            team_memberships.c.user_id == owner_id,
+            team_memberships.c.active.is_(True))).first() is not None
+
     def approve_repository(self, approver_id, grant):
         """Trusted operator setup; never accepts arbitrary paths through HTTP."""
         jobs, authorizations = self.job_table, self.authorization_table
@@ -64,6 +80,9 @@ class ResearchQueue:
                 users.c.active.is_(True), users.c.role.in_(["owner", "researcher"]))).first()
             if not approver or not recipient:
                 raise AccessDenied("Repository approval requires an active owner and research account")
+            if not self._active_authority(conn, {
+                    'approved_by': approver_id, 'owner_id': grant.owner_id}):
+                raise AccessDenied("Repository account must belong to the approving owner team")
             conn.execute(insert(authorizations).values(id=identifier, owner_id=grant.owner_id,
                 approved_by=approver_id, program_id=grant.program_id, root=str(grant.root),
                 policy_reference=grant.policy_reference, expires_at=int(grant.expires_at.timestamp()),
@@ -136,6 +155,8 @@ class ResearchQueue:
                 authorizations.c.expires_at > now)).mappings().first()
             if not authorization:
                 raise AccessDenied("Authorization unavailable")
+            if not self._active_authority(conn, authorization):
+                raise AccessDenied("Authorization owner is inactive or no longer controls this team")
             if price_policy_id is not None:
                 from .model_profiles import language, profile
                 if data['profile_sha256'] != profile(language(conn, authorization_id))[0]:
@@ -176,7 +197,8 @@ class ResearchQueue:
             authorizations.c.owner_id == job["owner_id"], authorizations.c.active.is_(True),
             authorizations.c.expires_at > now)).mappings().first()
         control = conn.execute(select(controls).where(controls.c.owner_id == job["owner_id"])).mappings().first()
-        if not account or not policy or not control:
+        if (not account or not policy or not control
+                or not self._active_authority(conn, policy)):
             raise JobStopped("authorization_unavailable")
         if self.authorization_table is repository_authorizations:
             dependency = self._dependency_approval(conn, policy)

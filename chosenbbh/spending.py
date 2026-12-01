@@ -8,7 +8,9 @@ import time
 import uuid
 from sqlalchemy import select, update, insert
 from .accounts import AccessDenied, audit
-from .database import users, operation_controls, system_controls, spending_budgets as budgets, spending_reservations as reservations
+from .database import (users, team_memberships, operation_controls,
+    system_controls, spending_budgets as budgets,
+    spending_reservations as reservations)
 from .migrations import require_current
 from .persistence import conflict_insert
 
@@ -27,6 +29,15 @@ def text(value, limit):
 class Spending:
     def __init__(self, engine):
         self.engine = engine
+
+    @staticmethod
+    def _same_team(conn, approver_id, owner_id):
+        if owner_id == approver_id:
+            return True
+        return conn.execute(select(team_memberships.c.user_id).where(
+            team_memberships.c.owner_id == approver_id,
+            team_memberships.c.user_id == owner_id,
+            team_memberships.c.active.is_(True))).first() is not None
 
     def approve(self, approver_id, owner_id, *, program_id, provider, model, policy_reference,
                 limit_microunits, expires_at, request_key):
@@ -52,6 +63,8 @@ class Spending:
                 if conn.execute(update(users).where(users.c.id == account_id, users.c.active.is_(True),
                         users.c.role.in_(roles)).values(active=True)).rowcount != 1:
                     raise AccessDenied('Budget requires active approving owner and research account')
+            if not self._same_team(conn, approver_id, owner_id):
+                raise AccessDenied('Budget account must belong to the approving owner team')
             conn.execute(conflict_insert(conn,budgets).values(id=identifier, request_key=request_key,
                 held_microunits=0, spent_microunits=0, active=True, **fields).on_conflict_do_nothing(
                     index_elements=[budgets.c.owner_id,budgets.c.request_key]))
@@ -89,6 +102,8 @@ class Spending:
                 if conn.execute(update(users).where(users.c.id == account,
                         users.c.active.is_(True), users.c.role.in_(roles)).values(active=True)).rowcount != 1:
                     raise AccessDenied('Active approving and research accounts required')
+            if not self._same_team(conn, approver_id, candidate['owner_id']):
+                raise AccessDenied('Budget account must remain in the approving owner team')
             row = conn.execute(select(budgets).where(budgets.c.id == budget_id).with_for_update()).mappings().one()
             pending = conn.execute(select(reservations.c.id).where(reservations.c.budget_id == budget_id,
                 reservations.c.state.in_(('reserved', 'started'))).limit(1)).first()
@@ -132,6 +147,8 @@ class Spending:
             if conn.execute(update(users).where(users.c.id == account_id,users.c.active.is_(True),
                     users.c.role.in_(roles)).values(active=True)).rowcount != 1:
                 raise AccessDenied('Budget account unavailable')
+        if not self._same_team(conn, candidate['approved_by'], owner_id):
+            raise AccessDenied('Budget team authority is unavailable')
         row = conn.execute(update(budgets).where(budgets.c.id == budget_id,budgets.c.owner_id == owner_id,
             budgets.c.active.is_(True)).values(active=True).returning(*budgets.c)).mappings().first()
         if not row or row['expires_at'] <= int(time.time()):

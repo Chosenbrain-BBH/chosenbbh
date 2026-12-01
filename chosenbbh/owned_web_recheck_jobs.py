@@ -79,12 +79,20 @@ class OwnedWebRecheckJobs:
         try:
             def still_authorized():
                 with self.engine.connect() as check:
-                    return check.execute(select(targets.c.id).where(
+                    target_is_active = check.execute(select(targets.c.id).where(
                         targets.c.owner_id == row['owner_id'],
                         targets.c.origin == origin,
                         targets.c.active.is_(True),
                         targets.c.execution_supported.is_(True),
                         targets.c.authorization_state == 'owner_attested')).first() is not None
+                    stop_is_clear = check.execute(select(system_controls.c.id).where(
+                        system_controls.c.id == 'global',
+                        system_controls.c.emergency_stopped.is_(False))).first() is not None
+                    lease_is_live = check.execute(select(jobs.c.scan_job_id).where(
+                        jobs.c.scan_job_id == identifier, jobs.c.state == 'running',
+                        jobs.c.lease_token == token,
+                        jobs.c.lease_until > int(time.time()))).first() is not None
+                    return target_is_active and stop_is_clear and lease_is_live
             result = recheck(origin, row["result"], allowed_origin=origin,
                              authorization_check=still_authorized)
             if len(json.dumps(result).encode("utf-8")) > 64_000:
@@ -100,6 +108,10 @@ class OwnedWebRecheckJobs:
                 targets.c.authorization_state == 'owner_attested')).first()
             if active is None:
                 result, state, error = None, 'cancelled', 'authorization_revoked'
+            stopped = conn.execute(select(system_controls.c.emergency_stopped).where(
+                system_controls.c.id == 'global')).scalar_one_or_none()
+            if stopped is not False:
+                result, state, error = None, 'cancelled', 'emergency_stop'
             changed = conn.execute(update(jobs).where(jobs.c.scan_job_id == identifier,
                 jobs.c.state == "running", jobs.c.lease_token == token,
                 jobs.c.lease_until > int(time.time())).values(
