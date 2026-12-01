@@ -1,0 +1,38 @@
+name: ChosenBBH checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install checked dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Check install scripts
+        run: bash -n bootstrap.sh install.sh
+      - name: Run standalone product tests
+        run: >-
+          python -m pytest -q -p no:cacheprovider
+          tests/test_authorized_target_workflow.py
+          tests/test_owned_web_probe.py
+          tests/test_owned_web_probe_control.py
+          tests/test_owned_web_probe_jobs.py
+          tests/test_owned_web_reports.py
+          tests/test_owned_web_schedules.py
+          tests/test_source_security_workflow.py
+          tests/test_standalone_product.py
+          tests/test_team_collaboration.py
+          tests/test_web_dashboard.py
