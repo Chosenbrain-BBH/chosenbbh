@@ -150,7 +150,10 @@ def _read_file(root: Path, relative: str, indexed_sha1: str, available: int) -> 
                 raise SecretSourceDemoFailed("Tracked source changed during capture")
         if len(data) != before.st_size or len(data) > available:
             raise SecretSourceDemoFailed("Tracked source exceeded byte bound")
-        git_blob = hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data)
+        git_blob = hashlib.sha1(
+            b"blob " + str(len(data)).encode("ascii") + b"\0" + data,
+            usedforsecurity=False,
+        )
         if git_blob.hexdigest() != indexed_sha1:
             raise SecretSourceDemoFailed("Tracked source differs from clean Git index")
         return data
