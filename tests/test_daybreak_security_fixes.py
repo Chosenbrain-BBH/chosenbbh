@@ -679,6 +679,29 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                 store.grant(first, record_id, second_id)
             engine.dispose()
 
+    def test_revoked_team_member_cannot_finish_record_reads(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            owner_id = accounts.bootstrap_owner(
+                'owner@example.test', 'controlled-owner-password')
+            owner = {'id': owner_id, 'email': 'owner@example.test', 'role': 'owner'}
+            invitation = accounts.invite(
+                owner, 'member@example.test', 'researcher')
+            member_id = accounts.register(
+                invitation, 'member@example.test', 'controlled-member-password')
+            member = {'id': member_id, 'email': 'member@example.test',
+                      'role': 'researcher'}
+            store = ControlStore(engine)
+            record_id = store.record(
+                owner_id, 'program', 'finding', {'title': 'private evidence'})
+            store.grant(owner, record_id, member_id)
+            self.assertEqual(store.get_record(member, record_id)['id'], record_id)
+            accounts.revoke_invitation(owner, digest(invitation))
+            with self.assertRaises(AccessDenied):
+                store.get_record(member, record_id)
+            engine.dispose()
+
     def test_revoking_target_cancels_jobs_and_request_callbacks(self):
         with TemporaryDirectory() as directory:
             engine = self._engine(directory)

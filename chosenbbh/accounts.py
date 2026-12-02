@@ -232,6 +232,18 @@ class Accounts:
                     team_memberships.c.active.is_(True))).mappings().first()
                 if membership is None:
                     raise AccessDenied('Accepted team membership is unavailable')
+                # Use the same user-then-membership lock order as team-scoped
+                # reads and reviewer writes. Once revocation commits, an
+                # already-running operation cannot pass a later live check.
+                locked_user = conn.execute(select(users.c.id).where(
+                    users.c.id == membership['user_id'],
+                    users.c.active.is_(True)).with_for_update()).first()
+                locked_membership = conn.execute(select(team_memberships.c.user_id).where(
+                    team_memberships.c.user_id == membership['user_id'],
+                    team_memberships.c.owner_id == actor['id'],
+                    team_memberships.c.active.is_(True)).with_for_update()).first()
+                if locked_user is None or locked_membership is None:
+                    raise AccessDenied('Accepted team membership is unavailable')
                 conn.execute(update(team_memberships).where(
                     team_memberships.c.user_id == membership['user_id'],
                     team_memberships.c.active.is_(True)).values(

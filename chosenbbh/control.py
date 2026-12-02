@@ -7,7 +7,7 @@ from sqlalchemy import select, insert, update, delete, or_, and_, exists, func, 
 from .accounts import AccessDenied, audit
 from .database import (records, access_grants, users, finding_identities,
     finding_observations, team_memberships)
-from .teams import team_owner_id
+from .teams import active_team_resource_condition, team_owner_id
 
 
 def remove_cross_team_grants(conn) -> None:
@@ -61,19 +61,12 @@ class ControlStore:
         return identifier
 
     def visible(self, actor):
-        with self.engine.connect() as conn:
-            owner_id = team_owner_id(conn, actor)
-        owner_membership = team_memberships.alias('record_owner_membership')
-        same_team = or_(records.c.owner_id == owner_id, exists(select(
-            owner_membership.c.user_id).where(
-            owner_membership.c.user_id == records.c.owner_id,
-            owner_membership.c.owner_id == owner_id,
-            owner_membership.c.active.is_(True))))
         granted = exists(select(access_grants.c.record_id).where(
             access_grants.c.record_id == records.c.id,
-            access_grants.c.user_id == actor["id"])) & same_team
-        condition = or_(records.c.owner_id == actor["id"], granted) & records.c.kind.not_in(
-            ('model_analysis_request', 'model_analysis_plan'))
+            access_grants.c.user_id == actor["id"]))
+        condition = (active_team_resource_condition(actor, records.c.owner_id)
+            & or_(records.c.owner_id == actor["id"], granted)
+            & records.c.kind.not_in(('model_analysis_request', 'model_analysis_plan')))
         if actor["role"] == "reviewer":
             condition = condition & records.c.kind.in_(["finding", "report"])
         from .source_evidence_retention import record_condition
@@ -86,10 +79,11 @@ class ControlStore:
             return self._record_index(actor,kind,before_record)
         if before_record is not None:
             raise ValueError("Cursor requires compact record projection")
-        query = select(records).where(self.visible(actor))
-        if kind:
-            query = query.where(records.c.kind == kind)
         with self.engine.connect() as conn:
+            team_owner_id(conn, actor)
+            query = select(records).where(self.visible(actor))
+            if kind:
+                query = query.where(records.c.kind == kind)
             from .source_evidence_retention import readable_record
             rows=[dict(row) for row in conn.execute(query.order_by(records.c.created_at, records.c.id).limit(200)).mappings()
                 if readable_record(conn,row)]
@@ -103,6 +97,7 @@ class ControlStore:
                 raise ValueError("Invalid record cursor")
         limits={'title':160,'rule_id':40,'action_type':40,'status':40,'submission_status':40}
         with self.engine.connect() as conn:
+            team_owner_id(conn, actor)
             if not conn.execute(select(users.c.id).where(users.c.id==actor['id'],
                 users.c.active.is_(True),users.c.role==actor['role'],
                 users.c.role.in_(['owner','researcher','reviewer']))).first():
@@ -158,6 +153,7 @@ class ControlStore:
 
     def get_record(self, actor, identifier):
         with self.engine.connect() as conn:
+            team_owner_id(conn, actor)
             row = conn.execute(select(records).where(records.c.id == identifier, self.visible(actor))).mappings().first()
             from .source_evidence_retention import readable_record
             if row and not readable_record(conn,row):row=None
@@ -219,6 +215,7 @@ class ControlStore:
         if record["kind"] != "finding":
             raise AccessDenied("Finding unavailable")
         with self.engine.connect() as conn:
+            team_owner_id(conn, actor)
             from .source_evidence_retention import observation_condition
             rows = conn.execute(select(finding_observations).join(finding_identities,
                 finding_identities.c.fingerprint == finding_observations.c.fingerprint).join(records,
@@ -232,6 +229,7 @@ class ControlStore:
     def _latest_evidence(self, actor, identifier):
         from .persistence import controlled_fingerprint, finding_fingerprint
         with self.engine.connect() as conn:
+            team_owner_id(conn, actor)
             active=conn.execute(select(users.c.id).where(users.c.id==actor['id'],
                 users.c.active.is_(True),users.c.role==actor['role'],
                 users.c.role.in_(['owner','researcher','reviewer']))).first()

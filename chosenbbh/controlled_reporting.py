@@ -8,6 +8,7 @@ from sqlalchemy import select, update, insert
 
 from .accounts import AccessDenied, audit
 from .database import users, records, finding_identities, finding_observations, finding_reviews, report_identities, report_revisions
+from .teams import team_owner_id
 from .persistence import conflict_insert
 from .validation import validate_evidence
 
@@ -152,6 +153,7 @@ class ControlledReporting:
         if before_revision is not None and (type(before_revision) is not int or before_revision < 1):
             raise ValueError('Invalid revision page cursor')
         with self.engine.connect() as conn:
+            team_owner_id(conn, actor)
             active = conn.execute(select(users.c.id).where(users.c.id == actor['id'],
                 users.c.active.is_(True), users.c.role == actor['role'],
                 users.c.role.in_(['owner','researcher','reviewer']))).first()
@@ -200,6 +202,7 @@ class ControlledReporting:
         if revision is not None and (type(revision) is not int or revision < 1):
             raise ValueError('Invalid report document revision')
         with (self.engine.connect() if _connection is None else nullcontext(_connection)) as conn:
+            team_owner_id(conn, actor)
             active = conn.execute(select(users.c.id).where(users.c.id == actor['id'],
                 users.c.active.is_(True), users.c.role == actor['role'],
                 users.c.role.in_(['owner', 'researcher', 'reviewer']))).first()

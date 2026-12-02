@@ -7,6 +7,7 @@ from .control import ControlStore
 from .source_evidence_retention import observation_condition,readable_record,readable_observation
 from .database import records, users, finding_identities, finding_observations, finding_reviews, system_controls
 from .persistence import conflict_insert
+from .teams import team_owner_id
 
 DECISIONS = {"false_positive", "insufficient_evidence", "needs_validation", "known_duplicate"}
 
@@ -32,6 +33,9 @@ class FindingReview:
         if (decision == "known_duplicate") != bool(duplicate_id):
             raise ValueError("Duplicate assessments require a related finding")
         with self.engine.begin() as conn:
+            # Hold live account and membership locks through the assessment so
+            # revocation and reviewer writes have a single commit order.
+            team_owner_id(conn, actor)
             # Serialize feedback publication with allocation/worker publication.
             # This records an annotation without resuming stopped operations.
             conn.execute(update(system_controls).where(system_controls.c.id == 'global')
@@ -68,6 +72,7 @@ class FindingReview:
 
     def history(self, actor, identifier):
         with self.engine.connect() as conn:
+            team_owner_id(conn, actor)
             self._finding(conn, actor, identifier)
             result=[]
             for row in conn.execute(select(finding_reviews)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from sqlalchemy import func, select, insert
+from sqlalchemy import exists, func, or_, select, insert
 
 from .accounts import AccessDenied
 from .activity import snapshot as activity_snapshot
@@ -21,7 +21,7 @@ def team_owner_id(conn, actor: dict) -> str:
         raise AccessDenied("Active team account required")
     account = conn.execute(select(users).where(
         users.c.id == actor["id"], users.c.role == actor["role"],
-        users.c.active.is_(True))).mappings().first()
+        users.c.active.is_(True)).with_for_update(read=True)).mappings().first()
     if account is None:
         raise AccessDenied("Active team account required")
     if account["role"] == "owner":
@@ -31,10 +31,68 @@ def team_owner_id(conn, actor: dict) -> str:
         owner, owner.c.id == team_memberships.c.owner_id).where(
         team_memberships.c.user_id == account['id'],
         team_memberships.c.active.is_(True),
-        owner.c.role == 'owner', owner.c.active.is_(True))).scalar_one_or_none()
+        owner.c.role == 'owner', owner.c.active.is_(True)
+        ).with_for_update(read=True)).scalar_one_or_none()
     if membership is None:
         raise AccessDenied("Active team membership unavailable")
     return membership
+
+
+def active_team_owner_condition(actor: dict, owner_id_column):
+    """Bind a protected row to the requester's live account and membership."""
+    if (not isinstance(actor, dict) or type(actor.get("id")) is not str
+            or actor.get("role") not in {"owner", "researcher", "reviewer"}):
+        raise AccessDenied("Active team account required")
+    account = users.alias("requesting_team_account")
+    if actor["role"] == "owner":
+        return exists(select(account.c.id).where(
+            account.c.id == actor["id"], account.c.role == "owner",
+            account.c.active.is_(True), owner_id_column == actor["id"]))
+    membership = team_memberships.alias("requesting_team_membership")
+    owner = users.alias("requesting_team_owner")
+    return exists(select(membership.c.user_id).select_from(
+        membership.join(account, account.c.id == membership.c.user_id).join(
+            owner, owner.c.id == membership.c.owner_id)).where(
+        membership.c.user_id == actor["id"],
+        membership.c.active.is_(True),
+        account.c.role == actor["role"], account.c.active.is_(True),
+        owner.c.role == "owner", owner.c.active.is_(True),
+        owner_id_column == membership.c.owner_id))
+
+
+def active_team_resource_condition(actor: dict, resource_owner_column):
+    """Authorize a team-owned or active teammate-owned resource atomically."""
+    if (not isinstance(actor, dict) or type(actor.get("id")) is not str
+            or actor.get("role") not in {"owner", "researcher", "reviewer"}):
+        raise AccessDenied("Active team account required")
+    account = users.alias("resource_requesting_account")
+    resource_membership = team_memberships.alias("resource_owner_membership")
+    resource_account = users.alias("resource_owner_account")
+
+    def same_team(team_owner_column):
+        return or_(resource_owner_column == team_owner_column,
+            exists(select(resource_membership.c.user_id).select_from(
+                resource_membership.join(resource_account,
+                    resource_account.c.id == resource_membership.c.user_id)).where(
+                resource_membership.c.user_id == resource_owner_column,
+                resource_membership.c.owner_id == team_owner_column,
+                resource_membership.c.active.is_(True),
+                resource_account.c.active.is_(True))))
+
+    if actor["role"] == "owner":
+        return exists(select(account.c.id).where(
+            account.c.id == actor["id"], account.c.role == "owner",
+            account.c.active.is_(True), same_team(actor["id"])))
+    membership = team_memberships.alias("resource_requesting_membership")
+    owner = users.alias("resource_requesting_team_owner")
+    return exists(select(membership.c.user_id).select_from(
+        membership.join(account, account.c.id == membership.c.user_id).join(
+            owner, owner.c.id == membership.c.owner_id)).where(
+        membership.c.user_id == actor["id"],
+        membership.c.active.is_(True),
+        account.c.role == actor["role"], account.c.active.is_(True),
+        owner.c.role == "owner", owner.c.active.is_(True),
+        same_team(membership.c.owner_id)))
 
 
 def backfill_memberships(conn) -> None:
