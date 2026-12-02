@@ -912,19 +912,19 @@ def create_api(engine, *, require_tls=True, mfa_key=None, require_mfa=False, not
             raise HTTPException(403, 'Owner access required')
         from .owned_test_jobs import owned_test_job_list
         dispatcher = app.state.owned_test_job_dispatcher
-        worker_status, report_store_status = (
-            dispatcher.dispatch_status() if dispatcher is not None
-            else (getattr(app.state, 'owned_test_worker_status', 'not_configured'),
-                  getattr(app.state, 'owned_test_report_store_status',
-                          'not_configured')))
-        latest_runs = (dispatcher.latest_run_summaries()
-                       if dispatcher is not None else {})
+        if dispatcher is not None:
+            from .owned_test_dispatch import OwnedTestDispatchDenied
+            try:
+                listing = dispatcher.listing_for_owner(owner_id=user['id'])
+            except OwnedTestDispatchDenied:
+                raise HTTPException(404, 'Owned-test jobs unavailable') from None
+            return owned_test_job_list(**listing)
         return owned_test_job_list(
-            worker_status=worker_status,
-            report_store_status=report_store_status,
-            latest_runs=latest_runs,
-            available_job_ids=(dispatcher.registered_job_ids
-                               if dispatcher is not None else None))
+            worker_status=getattr(app.state, 'owned_test_worker_status',
+                                  'not_configured'),
+            report_store_status=getattr(
+                app.state, 'owned_test_report_store_status', 'not_configured'),
+            latest_runs={})
 
     @app.post('/owned-test-jobs/{job_id}/runs', status_code=202)
     def run_owned_test_job(job_id: str, user=Depends(actor)):

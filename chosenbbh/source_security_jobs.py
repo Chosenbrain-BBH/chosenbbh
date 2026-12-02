@@ -9,7 +9,7 @@ import secrets
 import time
 import uuid
 
-from sqlalchemy import exists, insert, select, update
+from sqlalchemy import exists, func, insert, select, update
 
 from .accounts import AccessDenied
 from .database import (source_projects as projects,
@@ -18,6 +18,14 @@ from .database import (source_projects as projects,
 from .source_security_scan import scan
 from .team_notifications import record as notify_team
 from .teams import team_owner_id
+
+
+MAX_ACTIVE_JOBS_PER_OWNER = 1
+MAX_JOBS_PER_OWNER_PER_HOUR = 12
+
+
+class SourceSecurityQueueBusy(ValueError):
+    pass
 
 
 def configured_research_root() -> Path:
@@ -44,7 +52,7 @@ class SourceSecurityJobs:
                 or type(actor.get("id")) is not str
                 or not conn.execute(select(users.c.id).where(
                     users.c.id == actor["id"], users.c.role == "owner",
-                    users.c.active.is_(True))).first()):
+                    users.c.active.is_(True)).with_for_update()).first()):
             raise AccessDenied("Active owner required")
 
     def enqueue(self, actor: dict, project_id: str) -> str:
@@ -61,6 +69,22 @@ class SourceSecurityJobs:
                 system_controls.c.id == "global")).scalar_one_or_none()
             if stopped is not False:
                 raise AccessDenied("Source security checks are stopped")
+            active = conn.execute(select(jobs.c.id, jobs.c.project_id).where(
+                jobs.c.owner_id == actor["id"],
+                jobs.c.state.in_(("queued", "running"))).order_by(
+                    jobs.c.created_at, jobs.c.id).limit(
+                        MAX_ACTIVE_JOBS_PER_OWNER)).mappings().first()
+            if active is not None:
+                if active["project_id"] == project_id:
+                    return active["id"]
+                raise SourceSecurityQueueBusy(
+                    "One source security job is already pending for this owner")
+            recent = conn.execute(select(func.count()).select_from(jobs).where(
+                jobs.c.owner_id == actor["id"],
+                jobs.c.created_at >= int(time.time()) - 3600)).scalar_one()
+            if recent >= MAX_JOBS_PER_OWNER_PER_HOUR:
+                raise SourceSecurityQueueBusy(
+                    "Source security hourly job limit reached")
             conn.execute(insert(jobs).values(
                 id=identifier, owner_id=actor["id"], project_id=project_id,
                 state="queued", attempts=0, created_at=int(time.time())))
@@ -144,10 +168,17 @@ class SourceSecurityJobs:
                 jobs.c.attempts >= 2).values(
                     state="failed", lease_token=None, lease_until=None,
                     finished_at=now, error_code="attempt_limit"))
+            completed = jobs.alias("completed_source_jobs")
+            last_finished_for_owner = select(
+                func.max(completed.c.finished_at)).where(
+                    completed.c.owner_id == jobs.c.owner_id,
+                    completed.c.finished_at.is_not(None)).correlate(
+                        jobs).scalar_subquery()
             row = conn.execute(select(jobs, projects.c.relative_path,
                 projects.c.active.label("project_active")).join(
                 projects, projects.c.id == jobs.c.project_id).where(
                 jobs.c.state == "queued", jobs.c.attempts < 2).order_by(
+                func.coalesce(last_finished_for_owner, 0),
                 jobs.c.created_at, jobs.c.id).with_for_update(
                 skip_locked=True).limit(1)).mappings().first()
             if row is None:

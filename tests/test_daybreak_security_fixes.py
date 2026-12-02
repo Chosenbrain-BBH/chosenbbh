@@ -33,6 +33,8 @@ from chosenbbh.owned_web_probe_jobs import PROBE_LEASE_SECONDS, OwnedWebProbeJob
 from chosenbbh.owned_web_recheck import recheck as web_recheck
 from chosenbbh.owned_web_recheck_jobs import (
     RECHECK_LEASE_SECONDS, OwnedWebRecheckJobs)
+from chosenbbh.owned_test_dispatch import (
+    OwnedTestDispatchDenied, OwnedTestJobDispatcher)
 from chosenbbh.owned_web_reports import markdown
 from chosenbbh.owned_web_nuclei import OwnedWebNucleiDenied, _run as run_nuclei
 from chosenbbh.spending import Spending
@@ -40,7 +42,8 @@ from chosenbbh.source_security_scan import (
     SourceSecurityFailed, _bandit, _read_regular, scan)
 from chosenbbh.source_security_reports import markdown as source_markdown
 from chosenbbh.source_projects import SourceProjects
-from chosenbbh.source_security_jobs import SourceSecurityJobs
+from chosenbbh.source_security_jobs import (
+    SourceSecurityJobs, SourceSecurityQueueBusy)
 from chosenbbh.source_security_recheck_jobs import SourceSecurityRecheckJobs
 from chosenbbh.scanner_submission_approval_store import (
     OfflineScannerSubmissionApprovalStore, ScannerSubmissionApprovalHeld)
@@ -88,6 +91,85 @@ class DaybreakSecurityFixTests(unittest.TestCase):
         asyncio.run(RequestBodyLimitMiddleware(
             downstream, max_body_bytes=1024)(scope, receive, send))
         self.assertEqual(sent[0]["status"], 413)
+
+    def test_owned_test_listing_requires_exact_runtime_owner(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            first_id = accounts.bootstrap_owner(
+                "first@example.test", "controlled-first-password")
+            accounts.bootstrap_owner(
+                "second@example.test", "controlled-second-password")
+            first_token = accounts.login(
+                "first@example.test", "controlled-first-password")
+            second_token = accounts.login(
+                "second@example.test", "controlled-second-password")
+            dispatcher = OwnedTestJobDispatcher(
+                Path(directory).resolve() / "owned-runs",
+                owner_id=first_id, adapters={})
+            client = TestClient(create_api(engine, require_tls=False,
+                owned_test_job_dispatcher=dispatcher))
+            try:
+                allowed = client.get("/owned-test-jobs", headers={
+                    "Authorization": "Bearer " + first_token})
+                denied = client.get("/owned-test-jobs", headers={
+                    "Authorization": "Bearer " + second_token})
+                self.assertEqual(allowed.status_code, 200, allowed.text)
+                self.assertEqual(denied.status_code, 404, denied.text)
+                with self.assertRaises(OwnedTestDispatchDenied):
+                    dispatcher.latest_run_summaries(owner_id=
+                        accounts.authenticate(second_token)["id"])
+            finally:
+                client.close()
+                engine.dispose()
+
+    def test_source_queue_coalesces_and_bounds_each_owner_fairly(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            research = root / "research"
+            research.mkdir()
+            for name in ("first", "first-next", "second"):
+                (research / name).mkdir()
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            first_id = accounts.bootstrap_owner(
+                "first@example.test", "controlled-first-password")
+            second_id = accounts.bootstrap_owner(
+                "second@example.test", "controlled-second-password")
+            first = {"id": first_id, "role": "owner"}
+            second = {"id": second_id, "role": "owner"}
+            registry = SourceProjects(engine)
+
+            def project(owner, path):
+                return registry.create(owner, label=path,
+                    relative_path=path,
+                    authorization_reference="Owned queue fairness fixture")
+
+            first_project = project(first, "first")
+            first_next = project(first, "first-next")
+            second_project = project(second, "second")
+            queue = SourceSecurityJobs(engine, research,
+                manifest_key="source-security-test-key-0000000000000001")
+            first_job = queue.enqueue(first, first_project["id"])
+            self.assertEqual(queue.enqueue(first, first_project["id"]), first_job)
+            with self.assertRaises(SourceSecurityQueueBusy):
+                queue.enqueue(first, first_next["id"])
+            observed = []
+
+            def bounded_scan(_root, relative_path, **_kwargs):
+                observed.append(relative_path)
+                return {"findings": [], "profile": "test"}
+
+            with patch("chosenbbh.source_security_jobs.scan",
+                       side_effect=bounded_scan):
+                self.assertTrue(queue.run_once())
+                second_job = queue.enqueue(second, second_project["id"])
+                replacement = queue.enqueue(first, first_next["id"])
+                self.assertNotEqual(replacement, first_job)
+                self.assertTrue(queue.run_once())
+            self.assertEqual(observed, ["first", "second"])
+            self.assertEqual(queue.get(second, second_job)["state"], "succeeded")
+            engine.dispose()
 
     def test_owner_can_revoke_an_accepted_member_and_all_sessions(self):
         with TemporaryDirectory() as directory:

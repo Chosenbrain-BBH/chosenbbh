@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .accounts import AccessDenied
 from .source_projects import SourceProjects
-from .source_security_jobs import SourceSecurityJobs
+from .source_security_jobs import SourceSecurityJobs, SourceSecurityQueueBusy
 from .source_security_reports import build as build_report, markdown as markdown_report
 
 
@@ -47,7 +47,10 @@ def install_routes(app, engine, actor):
 
     @app.post("/source-security-jobs", status_code=202)
     def enqueue_source_security_job(data: SourceJobInput, user=Depends(actor)):
-        return {"job_id": queue.enqueue(user, data.project_id)}
+        try:
+            return {"job_id": queue.enqueue(user, data.project_id)}
+        except SourceSecurityQueueBusy as error:
+            raise HTTPException(409, str(error)) from error
 
     @app.get("/source-security-jobs")
     def list_source_security_jobs(user=Depends(actor)):

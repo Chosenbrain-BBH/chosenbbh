@@ -231,6 +231,11 @@ class OwnedTestJobDispatcher:
         self.grant_issuer = grant_issuer
         self.clock = clock or (lambda: datetime.now(timezone.utc))
 
+    def _require_owner(self, owner_id: str) -> None:
+        if (type(owner_id) is not str or not _ID.fullmatch(owner_id)
+                or owner_id != self.owner_id):
+            raise OwnedTestDispatchDenied("Configured owner-only scanner job required")
+
     @property
     def configured(self) -> bool:
         if not self.adapters or self.grant_issuer is None:
@@ -250,6 +255,7 @@ class OwnedTestJobDispatcher:
         return tuple(sorted(self.adapters))
 
     def dispatch_for_owner(self, job_id: str, *, owner_id: str) -> dict:
+        self._require_owner(owner_id)
         if self.grant_issuer is None:
             raise OwnedTestDispatchDenied("Owner job grant issuer is not configured")
         grant = self.grant_issuer(job_id, owner_id)
@@ -260,8 +266,8 @@ class OwnedTestJobDispatcher:
         now = self.clock()
         row = _job(job_id)
         adapter = self.adapters.get(job_id)
-        if (adapter is None or not self.configured or type(grant) is not OwnedJobGrant
-                or owner_id != self.owner_id):
+        self._require_owner(owner_id)
+        if (adapter is None or not self.configured or type(grant) is not OwnedJobGrant):
             raise OwnedTestDispatchDenied("Configured owner-only scanner job required")
         grant.require_current(now, job_id=job_id, owner_id=owner_id)
         _validate_adapter(row, adapter)
@@ -409,8 +415,8 @@ class OwnedTestJobDispatcher:
                 "Owned scanner run failed or became uncertain; it was not retried") from exc
 
     def read(self, run_id: str, *, owner_id: str) -> dict:
-        if (type(run_id) is not str or _RUN_ID.fullmatch(run_id) is None
-                or owner_id != self.owner_id):
+        self._require_owner(owner_id)
+        if type(run_id) is not str or _RUN_ID.fullmatch(run_id) is None:
             raise OwnedTestDispatchDenied("Owner-only run identity required")
         run_dir = _private_directory(self.private_root / "runs" / run_id, create=False)
         record = _read_run_record(run_dir)
@@ -457,13 +463,14 @@ class OwnedTestJobDispatcher:
         result["external_submission_enabled"] = False
         return result
 
-    def latest_run_summaries(self) -> dict[str, dict]:
+    def latest_run_summaries(self, *, owner_id: str) -> dict[str, dict]:
         """Return metadata-only summaries for the newest unexpired run per job.
 
         Full reports are integrity-checked through read(), but only bounded
         counts, hashes, and exact operation coverage leave this private store.
         Raw observations and native report bodies stay on the run-detail route.
         """
+        self._require_owner(owner_id)
         runs_root = self.private_root / "runs"
         if not runs_root.exists():
             return {}
@@ -481,7 +488,7 @@ class OwnedTestJobDispatcher:
         valid_ids = {row["id"] for row in owned_test_job_list()["jobs"]}
         for _, run_id in sorted(candidates, reverse=True)[:32]:
             try:
-                record = self.read(run_id, owner_id=self.owner_id)
+                record = self.read(run_id, owner_id=owner_id)
             except OwnedTestDispatchDenied as exc:
                 if "expired" in str(exc).lower():
                     continue
@@ -637,6 +644,17 @@ class OwnedTestJobDispatcher:
     def dispatch_status(self) -> tuple[str, str]:
         return (("configured", "configured") if self.configured else
                 ("unavailable", "unavailable"))
+
+    def listing_for_owner(self, *, owner_id: str) -> dict:
+        """Return one exact owner's bounded API-listing inputs."""
+        self._require_owner(owner_id)
+        worker_status, report_store_status = self.dispatch_status()
+        return {
+            "worker_status": worker_status,
+            "report_store_status": report_store_status,
+            "latest_runs": self.latest_run_summaries(owner_id=owner_id),
+            "available_job_ids": self.registered_job_ids,
+        }
 
 
 def _validate_adapter(job: dict, adapter: OwnedJobAdapter) -> None:
