@@ -22,6 +22,7 @@ class AccessDenied(ValueError):
 
 _PASSWORD_WORK_SLOTS = threading.BoundedSemaphore(4)
 _MAX_LOGIN_LIMIT_ROWS = 1000
+_LOGIN_FAILURE_FLOOR_SECONDS = 1.0
 
 
 def digest(token):
@@ -147,6 +148,12 @@ def record_failed_attempt(engine, identity, now):
 def delay_failed_attempt(engine, identity, now):
     attempts = record_failed_attempt(engine, identity, now)
     time.sleep(min(0.05 * attempts, 1.0))
+
+
+def delay_login_failure(started_at):
+    """Keep invalid primary-credential timing independent of account presence."""
+    elapsed = max(0.0, time.monotonic() - started_at)
+    time.sleep(max(0.0, _LOGIN_FAILURE_FLOOR_SECONDS - elapsed))
 
 
 class Accounts:
@@ -305,6 +312,7 @@ class Accounts:
         return identifier
 
     def login(self, email, password, otp=None, recovery_code=None, *, source=None):
+        started_at = time.monotonic()
         email = normalize_email(email)
         now = int(time.time())
         source = source.strip().lower() if isinstance(source, str) else "direct"
@@ -329,12 +337,11 @@ class Accounts:
             _PASSWORD_WORK_SLOTS.release()
         if not user or not valid or not user["active"]:
             if user:
-                delay_failed_attempt(self.engine, account_key, now)
-            else:
-                # Unknown attacker-selected identities already consumed the
-                # source-bound gates and the same password-hash work. Do not
-                # allocate one durable account row for every invented email.
-                time.sleep(0.05)
+                record_failed_attempt(self.engine, account_key, now)
+            # Missing identities already consumed the same PBKDF2 and
+            # source-bound gates. A fixed total floor hides the database lookup
+            # result without allocating an account-wide row for invented email.
+            delay_login_failure(started_at)
             raise AccessDenied("Invalid credentials")
         token = secrets.token_urlsafe(32)
         try:

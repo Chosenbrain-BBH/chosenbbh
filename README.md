@@ -45,9 +45,13 @@ mutable branch directly into a shell.
 ```bash
 release_commit='8d7a7213c1e3493bc19a55e876251c97cd5566a1'
 bootstrap_sha256='1348a37f71659dcf655bbf8eb28b6947895a15346144c37915691463e57cb895'
-curl -fsSLo /tmp/chosenbbh-bootstrap.sh "https://raw.githubusercontent.com/Chosenbrain-BBH/chosenbbh/${release_commit}/bootstrap.sh" && \
-  printf '%s  %s\n' "$bootstrap_sha256" /tmp/chosenbbh-bootstrap.sh | sha256sum -c - && \
-  bash /tmp/chosenbbh-bootstrap.sh --ref "$release_commit" --domain chosenbbh.example.com --email owner@example.com
+umask 077
+install_dir="$(mktemp -d /tmp/chosenbbh-install.XXXXXXXX)" || exit 1
+trap 'rm -rf -- "$install_dir"' EXIT HUP INT TERM
+bootstrap_path="$install_dir/bootstrap.sh"
+curl -fsSLo "$bootstrap_path" "https://raw.githubusercontent.com/Chosenbrain-BBH/chosenbbh/${release_commit}/bootstrap.sh" && \
+  printf '%s  %s\n' "$bootstrap_sha256" "$bootstrap_path" | sha256sum -c - && \
+  bash "$bootstrap_path" --ref "$release_commit" --domain chosenbbh.example.com --email owner@example.com
 ```
 
 The installer asks for the first owner password without displaying it. It then

@@ -127,6 +127,13 @@ class StandaloneProductTests(unittest.TestCase):
         self.assertNotIn("CHOSENBBH_REPOSITORY_REF:-main", text)
         self.assertNotIn("version 0", text.lower())
 
+    def test_documented_bootstrap_uses_a_private_random_directory(self):
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn("umask 077", readme)
+        self.assertIn("mktemp -d /tmp/chosenbbh-install.XXXXXXXX", readme)
+        self.assertIn('bootstrap_path="$install_dir/bootstrap.sh"', readme)
+        self.assertNotIn("/tmp/chosenbbh-bootstrap.sh", readme)
+
     def test_readme_is_current_product_guidance_not_historical_release_state(self):
         text = (ROOT / "README.md").read_text()
         self.assertIn("curl -fsSLo", text)

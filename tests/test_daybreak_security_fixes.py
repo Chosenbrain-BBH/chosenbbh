@@ -281,6 +281,42 @@ class DaybreakSecurityFixTests(unittest.TestCase):
             self.assertEqual(delay.call_count, 15)
             engine.dispose()
 
+    def test_failed_login_timing_does_not_reveal_account_presence(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            accounts.bootstrap_owner(
+                "active@example.test", "controlled-owner-password")
+            inactive_id = accounts.bootstrap_owner(
+                "inactive@example.test", "controlled-owner-password")
+            with engine.begin() as conn:
+                conn.execute(update(users).where(
+                    users.c.id == inactive_id).values(active=False))
+
+            observed = {}
+            with patch("chosenbbh.accounts.password_matches",
+                       return_value=False), patch(
+                       "chosenbbh.accounts.time.monotonic",
+                       return_value=100.0), patch(
+                       "chosenbbh.accounts.time.sleep") as delay:
+                for email in ("active@example.test", "inactive@example.test",
+                              "missing@example.test"):
+                    before = delay.call_count
+                    for _ in range(3):
+                        with self.assertRaises(AccessDenied):
+                            accounts.login(email, "wrong-password-value",
+                                source="198.51.100.18")
+                    observed[email] = [call.args for call in
+                        delay.call_args_list[before:]]
+
+            self.assertEqual(observed["active@example.test"],
+                             observed["inactive@example.test"])
+            self.assertEqual(observed["active@example.test"],
+                             observed["missing@example.test"])
+            self.assertEqual(observed["active@example.test"],
+                             [(1.0,), (1.0,), (1.0,)])
+            engine.dispose()
+
     def test_rotating_real_sources_cannot_bypass_account_mfa_limit(self):
         from cryptography.fernet import Fernet
 
