@@ -956,6 +956,9 @@ class DaybreakSecurityFixTests(unittest.TestCase):
         dockerfile = (root / "deployment/Dockerfile").read_text()
         self.assertIn("https://deb.debian.org", dockerfile)
         self.assertNotIn("RUN apt-get update", dockerfile)
+        self.assertIn("RUN chmod -R a=rX /app/chosenbbh", dockerfile)
+        self.assertLess(dockerfile.index("RUN chmod -R a=rX /app/chosenbbh"),
+                        dockerfile.index("USER 10001:10001"))
         self.assertIn('mv -- "$release" "$previous"', bootstrap)
         self.assertIn('mv -- "$temporary" "$release"', bootstrap)
         self.assertIn('CHOSENBBH_VERIFIED_RELEASE_COMMIT="$commit"', bootstrap)

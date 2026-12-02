@@ -17,5 +17,6 @@ COPY requirements-production.lock ./
 RUN python -m pip install --no-cache-dir --require-hashes \
     -r requirements-production.lock
 COPY chosenbbh ./chosenbbh
+RUN chmod -R a=rX /app/chosenbbh
 USER 10001:10001
 CMD ["python", "-m", "uvicorn", "chosenbbh.server:create_configured_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
