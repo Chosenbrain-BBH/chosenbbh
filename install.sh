@@ -11,6 +11,7 @@ domain="${CHOSENBBH_DOMAIN:-}"
 email="${CHOSENBBH_OWNER_EMAIL:-}"
 http_port="${CHOSENBBH_HTTP_PORT:-80}"
 https_port="${CHOSENBBH_HTTPS_PORT:-443}"
+verified_release_commit="${CHOSENBBH_VERIFIED_RELEASE_COMMIT:-}"
 
 usage() {
   echo "Usage: ./install.sh --domain chosenbbh.example.com --email owner@example.com [--home /absolute/path]"
@@ -37,6 +38,16 @@ fi
 if [[ ! "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; then
   echo "--email must be the first owner's valid email address" >&2
   exit 2
+fi
+if [[ ! "$verified_release_commit" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "Run the verified bootstrap command with an immutable release commit" >&2
+  exit 2
+fi
+command -v git >/dev/null || { echo "Git is required" >&2; exit 1; }
+installed_commit="$(git -C "$root" rev-parse --verify HEAD 2>/dev/null || true)"
+if [[ "$installed_commit" != "$verified_release_commit" ]]; then
+  echo "Installer source does not match the verified release commit" >&2
+  exit 1
 fi
 if [[ ! "$http_port" =~ ^[0-9]+$ || ! "$https_port" =~ ^[0-9]+$ ]] \
     || (( 10#$http_port < 1 || 10#$http_port > 65535 \
@@ -169,12 +180,13 @@ new_mfa_key() {
     | base64 | tr -d '\r\n' | tr '/+' '_-'
 }
 
-ensure_mfa_config() {
+ensure_security_config() {
   [[ -f "$app_env" && ! -L "$app_env" ]] || {
     echo "The private application configuration is missing or unsafe" >&2
     exit 1
   }
-  local temporary line require_written=false key_present=false mfa_key
+  local temporary line require_written=false key_present=false \
+    manifest_key_present=false mfa_key source_manifest_key
   temporary="$(mktemp "$private/.application.env.XXXXXX")"
   while IFS= read -r line || [[ -n "$line" ]]; do
     case "$line" in
@@ -188,6 +200,14 @@ ensure_mfa_config() {
         printf '%s\n' "$line" >> "$temporary"
         key_present=true
         ;;
+      CHOSENBBH_SOURCE_MANIFEST_KEY=*)
+        source_manifest_key="${line#*=}"
+        if [[ "$manifest_key_present" == false \
+              && ${#source_manifest_key} -ge 32 ]]; then
+          printf '%s\n' "$line" >> "$temporary"
+          manifest_key_present=true
+        fi
+        ;;
       *) printf '%s\n' "$line" >> "$temporary" ;;
     esac
   done < "$app_env"
@@ -199,12 +219,17 @@ ensure_mfa_config() {
     printf 'CHOSENBBH_MFA_ENCRYPTION_KEY=%s\n' "$mfa_key" >> "$temporary"
     unset mfa_key
   fi
+  if [[ "$manifest_key_present" == false ]]; then
+    source_manifest_key="$(new_mfa_key)"
+    printf 'CHOSENBBH_SOURCE_MANIFEST_KEY=%s\n' "$source_manifest_key" >> "$temporary"
+    unset source_manifest_key
+  fi
   chmod 600 "$temporary"
   mv -f -- "$temporary" "$app_env"
 }
 
 if [[ -f "$complete" ]]; then
-  ensure_mfa_config
+  ensure_security_config
   compose up -d --build database api research-worker owned-web-probe-worker owned-web-recheck-worker source-security-worker source-security-recheck-worker scheduler caddy
   echo "ChosenBBH is running at https://$domain/app"
   exit 0
@@ -221,6 +246,7 @@ fi
 
 postgres_password="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
 mfa_key="$(new_mfa_key)"
+source_manifest_key="$(new_mfa_key)"
 printf '%s\n' "$postgres_password" | atomic_private_write "$postgres_password_file"
 printf '%s\n' "$owner_password" | atomic_private_write "$owner_password_file"
 unset owner_password owner_password_confirmation
@@ -229,13 +255,14 @@ atomic_private_write "$app_env" <<EOF
 CHOSENBBH_ENV=production
 CHOSENBBH_REQUIRE_MFA=true
 CHOSENBBH_MFA_ENCRYPTION_KEY=$mfa_key
+CHOSENBBH_SOURCE_MANIFEST_KEY=$source_manifest_key
 CHOSENBBH_DATABASE_HOST=database
 CHOSENBBH_DATABASE_PORT=5432
 CHOSENBBH_DATABASE_USER=chosenbbh
 CHOSENBBH_DATABASE_NAME=chosenbbh
 CHOSENBBH_DATABASE_PASSWORD_FILE=/run/secrets/postgres_password
 EOF
-unset mfa_key
+unset mfa_key source_manifest_key
 
 atomic_private_write "$compose_env" <<EOF
 CHOSENBBH_HOME=$home

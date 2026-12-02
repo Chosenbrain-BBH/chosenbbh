@@ -20,7 +20,7 @@ x-app: &app
   tmpfs: ["/tmp:size=64m,mode=1777"]
   pids_limit: 128
   restart: unless-stopped
-  networks: [core]
+  networks: [core, app-data]
   secrets: [postgres_password]
   depends_on:
     database:
@@ -45,7 +45,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     pids_limit: 128
     restart: unless-stopped
-    networks: [core]
+    networks: [app-data, scanner-data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U chosenbbh -d chosenbbh"]
       interval: 5s
@@ -80,7 +80,7 @@ services:
       - --forwarded-allow-ips
       - "*"
     expose: ["8000"]
-    networks: [core, edge]
+    networks: [core, edge, app-data]
     healthcheck:
       test: ["CMD", "python", "-c", "import socket;s=socket.create_connection(('127.0.0.1',8000),3);s.close()"]
       interval: 10s
@@ -99,18 +99,18 @@ services:
   owned-web-probe-worker:
     <<: *app
     command: ["python", "-m", "chosenbbh.owned_web_probe_worker"]
-    networks: [core, scanner-egress]
+    networks: [scanner-data, scanner-egress]
 
   owned-web-recheck-worker:
     <<: *app
     command: ["python", "-m", "chosenbbh.owned_web_recheck_worker"]
-    networks: [core, scanner-egress]
+    networks: [scanner-data, scanner-egress]
 
   source-security-worker:
     <<: *app
     command: ["python", "-m", "chosenbbh.source_security_worker"]
     mem_limit: 1g
-    networks: [core]
+    networks: [app-data]
     volumes:
       - type: bind
         source: ${CHOSENBBH_RESEARCH_ROOT:?Set the authorized source directory}
@@ -121,7 +121,7 @@ services:
     <<: *app
     command: ["python", "-m", "chosenbbh.source_security_recheck_worker"]
     mem_limit: 1g
-    networks: [core]
+    networks: [app-data]
     volumes:
       - type: bind
         source: ${CHOSENBBH_RESEARCH_ROOT:?Set the authorized source directory}
@@ -159,6 +159,10 @@ services:
 
 networks:
   core:
+    internal: true
+  app-data:
+    internal: true
+  scanner-data:
     internal: true
   edge: {}
   scanner-egress: {}

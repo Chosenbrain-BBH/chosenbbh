@@ -24,10 +24,19 @@ def configured_research_root() -> Path:
     return Path(os.environ.get("CHOSENBBH_RESEARCH_ROOT", "/research"))
 
 
+def configured_manifest_key() -> str:
+    key = os.environ.get("CHOSENBBH_SOURCE_MANIFEST_KEY", "")
+    if len(key.encode("utf-8")) < 32:
+        raise RuntimeError("Source manifest authentication key is not configured")
+    return key
+
+
 class SourceSecurityJobs:
-    def __init__(self, engine, research_root: Path | None = None):
+    def __init__(self, engine, research_root: Path | None = None,
+                 manifest_key: str | None = None):
         self.engine = engine
         self.research_root = research_root or configured_research_root()
+        self.manifest_key = manifest_key
 
     @staticmethod
     def _owner(conn, actor: dict) -> None:
@@ -75,7 +84,8 @@ class SourceSecurityJobs:
                 jobs.c.created_at.desc(), jobs.c.id.desc()).limit(limit)
             ).mappings().all()
         return [{**self._public(row), "recheck": ({
-            "state": row["recheck_state"], "result": row["recheck_result"],
+            "state": row["recheck_state"],
+            "result": self._public_recheck_result(row["recheck_result"]),
             "error_code": row["recheck_error_code"],
         } if row["recheck_state"] is not None else None)} for row in rows]
 
@@ -92,15 +102,29 @@ class SourceSecurityJobs:
         if row is None:
             raise AccessDenied("Source security job unavailable")
         return {**self._public(row), "recheck": ({
-            "state": proof["state"], "result": proof["result"],
+            "state": proof["state"],
+            "result": self._public_recheck_result(proof["result"]),
             "error_code": proof["error_code"],
         } if proof else None)}
 
     @staticmethod
+    def _public_recheck_result(result):
+        if not isinstance(result, dict):
+            return result
+        hidden = {"original_source_manifest_sha256",
+                  "current_source_manifest_sha256"}
+        return {key: value for key, value in result.items() if key not in hidden}
+
+    @staticmethod
     def _public(row) -> dict:
-        return {key: row[key] for key in (
+        public = {key: row[key] for key in (
             "id", "project_id", "label", "relative_path", "state", "attempts",
             "created_at", "started_at", "finished_at", "result", "error_code")}
+        result = public.get("result")
+        if isinstance(result, dict) and "source_manifest_sha256" in result:
+            public["result"] = {key: value for key, value in result.items()
+                                if key != "source_manifest_sha256"}
+        return public
 
     def run_once(self) -> bool:
         now = int(time.time())
@@ -161,7 +185,9 @@ class SourceSecurityJobs:
 
         try:
             result = scan(self.research_root, row["relative_path"],
-                          authorization_check=still_authorized)
+                          authorization_check=still_authorized,
+                          manifest_key=(self.manifest_key
+                              or configured_manifest_key()))
             if len(json.dumps(result).encode("utf-8")) > 8_000_000:
                 raise ValueError("Source result exceeds storage limit")
             state, error = "succeeded", None

@@ -129,7 +129,8 @@ if [[ ! -x "$release/install.sh" ]]; then
 fi
 
 ln -sfn "$release" "$source_root/current"
-CHOSENBBH_HOME="$runtime_home" "$release/install.sh" \
+CHOSENBBH_HOME="$runtime_home" CHOSENBBH_VERIFIED_RELEASE_COMMIT="$commit" \
+  "$release/install.sh" \
   --domain "$domain" --email "$email" --home "$runtime_home"
 
 echo "Installed source: $release"

@@ -50,7 +50,8 @@ def build(job: dict) -> dict:
                         else "not_started"),
         "started_at": job.get("started_at"),
         "finished_at": job.get("finished_at"),
-        "source_manifest_sha256": job["result"].get("source_manifest_sha256"),
+        "source_manifest_hmac_sha256": job["result"].get(
+            "source_manifest_hmac_sha256"),
         "coverage": job["result"].get("coverage"),
         "tools": job["result"].get("tools"),
         "categories": job["result"].get("categories"),
@@ -63,6 +64,7 @@ def build(job: dict) -> dict:
             "Only supported text files inside the recorded server source folder were analyzed.",
             "Generated directories, links, binaries and oversized files are excluded and counted in coverage.",
             "Dependency checks currently detect unsafe pinning patterns; they do not claim a current advisory database match.",
+            "A signal is marked reproduced only when the keyed source snapshot authenticator also matches.",
             "Scanner signals and reproduced patterns are not automatically verified vulnerabilities.",
             "This report does not authorize disclosure or submission.",
         ],
@@ -92,7 +94,7 @@ def markdown(report: dict) -> str:
 - **Scan:** {scan_state}
 - **Independent proof:** {proof_state}
 - **Candidate signals:** {finding_count}
-- **Source manifest SHA-256:** `{source_manifest_sha256}`
+- **Source snapshot authenticator:** `{source_manifest_hmac_sha256}`
 
 ## Findings
 

@@ -12,15 +12,17 @@ from sqlalchemy import exists, select, update
 from .database import (source_projects as projects,
     source_security_jobs as scans, source_security_recheck_jobs as jobs,
     system_controls)
-from .source_security_jobs import configured_research_root
+from .source_security_jobs import configured_manifest_key, configured_research_root
 from .source_security_recheck import recheck
 from .team_notifications import record as notify_team
 
 
 class SourceSecurityRecheckJobs:
-    def __init__(self, engine, research_root: Path | None = None):
+    def __init__(self, engine, research_root: Path | None = None,
+                 manifest_key: str | None = None):
         self.engine = engine
         self.research_root = research_root or configured_research_root()
+        self.manifest_key = manifest_key
 
     def run_once(self) -> bool:
         now = int(time.time())
@@ -88,7 +90,8 @@ class SourceSecurityRecheckJobs:
 
         try:
             result = recheck(self.research_root, row["relative_path"],
-                row["result"], authorization_check=still_authorized)
+                row["result"], authorization_check=still_authorized,
+                manifest_key=(self.manifest_key or configured_manifest_key()))
             if len(json.dumps(result).encode("utf-8")) > 4_000_000:
                 raise ValueError("Source proof result exceeds storage limit")
             state, error = "succeeded", None

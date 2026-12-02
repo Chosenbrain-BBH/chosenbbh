@@ -334,6 +334,17 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                 with self.assertRaises(GeneralSemgrepFailed):
                     semgrep_capture(root, None)
 
+    def test_source_snapshot_authenticator_requires_a_private_key(self):
+        from chosenbbh.source_security_scan import _manifest_authenticator
+
+        captured = {"app.py": b"TOKEN = 'guessable-fixture'\n"}
+        first = _manifest_authenticator(captured,
+            "source-manifest-first-key-000000000000001")
+        second = _manifest_authenticator(captured,
+            "source-manifest-second-key-00000000000001")
+        self.assertNotEqual(first, second)
+        self.assertRegex(first, r"^[0-9a-f]{64}$")
+
     def test_spending_and_repository_authority_stay_inside_active_team(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -426,7 +437,8 @@ class DaybreakSecurityFixTests(unittest.TestCase):
             project = project_store.create(owner, label='Owned source',
                 relative_path='project',
                 authorization_reference='Owner-controlled test source')
-            worker = SourceSecurityJobs(engine, research)
+            worker = SourceSecurityJobs(engine, research,
+                manifest_key='source-security-test-key-0000000000000001')
             job_id = worker.enqueue(owner, project['id'])
 
             def revoke_during_scan(*args, authorization_check=None, **kwargs):
@@ -474,7 +486,8 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                 conn.execute(insert(source_security_recheck_jobs).values(
                     scan_job_id=job_id, state='queued', attempts=0,
                     created_at=3))
-            worker = SourceSecurityRecheckJobs(engine, research)
+            worker = SourceSecurityRecheckJobs(engine, research,
+                manifest_key='source-security-test-key-0000000000000001')
 
             def stop_during_recheck(*args, authorization_check=None, **kwargs):
                 self.assertTrue(authorization_check())
@@ -554,7 +567,8 @@ class DaybreakSecurityFixTests(unittest.TestCase):
             with patch('chosenbbh.source_security_recheck_jobs.recheck',
                        side_effect=RuntimeError('controlled failure')):
                 self.assertTrue(SourceSecurityRecheckJobs(
-                    engine, research).run_once())
+                    engine, research,
+                    manifest_key='source-security-test-key-0000000000000001').run_once())
             with engine.connect() as conn:
                 row = conn.execute(select(
                     source_security_recheck_jobs.c.state,
@@ -639,6 +653,9 @@ class DaybreakSecurityFixTests(unittest.TestCase):
             (home / 'private').symlink_to(outside, target_is_directory=True)
             environment = os.environ.copy()
             environment['PATH'] = str(fake_bin) + os.pathsep + environment['PATH']
+            environment['CHOSENBBH_VERIFIED_RELEASE_COMMIT'] = subprocess.run(
+                ['git', '-C', str(root), 'rev-parse', 'HEAD'], check=True,
+                text=True, capture_output=True).stdout.strip()
             result = subprocess.run([
                 '/bin/bash', str(root / 'install.sh'),
                 '--domain', 'chosenbbh.example.test',
@@ -700,7 +717,8 @@ class DaybreakSecurityFixTests(unittest.TestCase):
 
             with patch("chosenbbh.source_security_scan.os.open", side_effect=racing_open):
                 with self.assertRaises(SourceSecurityFailed):
-                    scan(root, "project")
+                    scan(root, "project",
+                         manifest_key='source-security-test-key-0000000000000001')
 
     def test_markdown_report_neutralizes_target_controlled_markup(self):
         hostile = "q`) <img src=https://evil.invalid/x> ![x](https://evil.invalid/y)"
@@ -737,6 +755,7 @@ class DaybreakSecurityFixTests(unittest.TestCase):
         self.assertIn('secure_directory "$source_root/releases"', bootstrap)
         self.assertIn('mv -- "$release" "$previous"', bootstrap)
         self.assertIn('mv -- "$temporary" "$release"', bootstrap)
+        self.assertIn('CHOSENBBH_VERIFIED_RELEASE_COMMIT="$commit"', bootstrap)
 
 
 if __name__ == "__main__":

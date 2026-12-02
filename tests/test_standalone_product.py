@@ -76,6 +76,9 @@ class StandaloneProductTests(unittest.TestCase):
         self.assertIn("CHOSENBBH_HTTPS_PORT=$https_port", installer)
         self.assertIn("CHOSENBBH_REQUIRE_MFA=true", installer)
         self.assertIn("CHOSENBBH_MFA_ENCRYPTION_KEY=$mfa_key", installer)
+        self.assertIn("CHOSENBBH_SOURCE_MANIFEST_KEY=$source_manifest_key",
+                      installer)
+        self.assertIn("CHOSENBBH_VERIFIED_RELEASE_COMMIT", installer)
 
     def test_bootstrap_is_a_syntax_checked_one_command_entrypoint(self):
         bootstrap = ROOT / "bootstrap.sh"
@@ -90,6 +93,7 @@ class StandaloneProductTests(unittest.TestCase):
         text = bootstrap.read_text()
         self.assertIn("https://github.com/Chosenbrain-BBH/chosenbbh.git", text)
         self.assertIn('"$release/install.sh"', text)
+        self.assertIn('CHOSENBBH_VERIFIED_RELEASE_COMMIT="$commit"', text)
         self.assertIn('^[0-9a-f]{40}$', text)
         self.assertNotIn("CHOSENBBH_REPOSITORY_REF:-main", text)
         self.assertNotIn("version 0", text.lower())
@@ -100,6 +104,8 @@ class StandaloneProductTests(unittest.TestCase):
         self.assertIn("sha256sum -c -", text)
         self.assertIn("What works now", text)
         self.assertIn("Not yet supported or not yet product-verified", text)
+        self.assertNotIn("For a manual checkout", text)
+        self.assertIn("refuses direct execution from an unverified checkout", text)
         self.assertNotIn("Svaultai", text)
         self.assertNotRegex(text.lower(), r"app \*\*0\.")
 
@@ -140,8 +146,12 @@ class StandaloneProductTests(unittest.TestCase):
                 "research-worker", "source-security-worker",
                 "source-security-recheck-worker", "scheduler"})
             self.assertTrue(rendered["networks"]["core"]["internal"])
+            self.assertTrue(rendered["networks"]["app-data"]["internal"])
+            self.assertTrue(rendered["networks"]["scanner-data"]["internal"])
             self.assertFalse(rendered["networks"]["scanner-egress"].get("internal", False))
             database = rendered["services"]["database"]
+            self.assertEqual(set(database["networks"]),
+                             {"app-data", "scanner-data"})
             self.assertTrue(database["read_only"])
             self.assertEqual(database["cap_drop"], ["ALL"])
             self.assertEqual(set(database["cap_add"]), {
@@ -152,10 +162,29 @@ class StandaloneProductTests(unittest.TestCase):
             for name in ("source-security-worker",
                          "source-security-recheck-worker"):
                 service = rendered["services"][name]
-                self.assertEqual(service["networks"], {"core": None})
+                self.assertEqual(service["networks"], {"app-data": None})
                 source_mount = next(item for item in service["volumes"]
                                     if item["target"] == "/research")
                 self.assertTrue(source_mount["read_only"])
+            api_networks = set(rendered["services"]["api"]["networks"])
+            for name in ("owned-web-probe-worker",
+                         "owned-web-recheck-worker"):
+                service_networks = set(rendered["services"][name]["networks"])
+                self.assertEqual(service_networks,
+                                 {"scanner-data", "scanner-egress"})
+                self.assertTrue(api_networks.isdisjoint(service_networks))
+
+    def test_direct_installer_execution_requires_verified_bootstrap_binding(self):
+        with TemporaryDirectory() as directory:
+            result = subprocess.run([
+                "bash", str(ROOT / "install.sh"),
+                "--domain", "chosenbbh.example.test",
+                "--email", "owner@example.test", "--home", directory,
+            ], text=True, capture_output=True, timeout=10,
+                env={key: value for key, value in os.environ.items()
+                     if key != "CHOSENBBH_VERIFIED_RELEASE_COMMIT"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("verified bootstrap command", result.stderr)
 
 
 if __name__ == "__main__":

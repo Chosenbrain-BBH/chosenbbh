@@ -10,6 +10,7 @@ Internet-facing network.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -217,8 +218,10 @@ def _capture(project: int, authorization_check=None) -> tuple[dict[str, bytes], 
                       "captured_bytes": total, "skipped": skipped}
 
 
-def _manifest_sha256(captured: dict[str, bytes]) -> str:
-    digest = hashlib.sha256()
+def _manifest_authenticator(captured: dict[str, bytes], manifest_key: str) -> str:
+    if type(manifest_key) is not str or len(manifest_key.encode("utf-8")) < 32:
+        raise SourceSecurityFailed("Source manifest authentication key is missing")
+    digest = hmac.new(manifest_key.encode("utf-8"), digestmod=hashlib.sha256)
     for name, data in sorted(captured.items()):
         digest.update(name.encode("utf-8")); digest.update(b"\0")
         digest.update(hashlib.sha256(data).digest()); digest.update(b"\0")
@@ -456,14 +459,15 @@ def _bandit(captured: dict[str, bytes], authorization_check=None) -> tuple[list[
                           "findings": len(findings)}
 
 
-def scan(research_root: Path, relative_path: str, authorization_check=None) -> dict:
+def scan(research_root: Path, relative_path: str, authorization_check=None,
+         *, manifest_key: str) -> dict:
     _require_authorized(authorization_check)
     project = _open_project(research_root, relative_path)
     try:
         captured, coverage = _capture(project, authorization_check)
     finally:
         os.close(project)
-    manifest = _manifest_sha256(captured)
+    manifest = _manifest_authenticator(captured, manifest_key)
     findings = _fixed_checks(captured, authorization_check)
     bandit_findings, bandit = _bandit(captured, authorization_check)
     for item in bandit_findings:
@@ -476,7 +480,7 @@ def scan(research_root: Path, relative_path: str, authorization_check=None) -> d
     _require_authorized(authorization_check)
     return {
         "profile": "offline_source_security_v1",
-        "source_manifest_sha256": manifest,
+        "source_manifest_hmac_sha256": manifest,
         "coverage": coverage,
         "tools": {"chosenbbh_fixed_checks": {"status": "completed"},
                   "bandit": bandit},

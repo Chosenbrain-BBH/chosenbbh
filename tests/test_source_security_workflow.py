@@ -12,6 +12,8 @@ from chosenbbh.source_security_jobs import SourceSecurityJobs
 from chosenbbh.source_security_recheck import recheck
 from chosenbbh.source_security_recheck_jobs import SourceSecurityRecheckJobs
 
+MANIFEST_KEY = "source-security-test-key-0000000000000001"
+
 
 class SourceSecurityWorkflowTests(unittest.TestCase):
     @staticmethod
@@ -68,8 +70,10 @@ class SourceSecurityWorkflowTests(unittest.TestCase):
                     headers=owner_headers, json={"project_id": project["id"]})
                 self.assertEqual(queued.status_code, 202, queued.text)
                 job_id = queued.json()["job_id"]
-                self.assertTrue(SourceSecurityJobs(engine, research).run_once())
-                self.assertTrue(SourceSecurityRecheckJobs(engine, research).run_once())
+                self.assertTrue(SourceSecurityJobs(engine, research,
+                    manifest_key=MANIFEST_KEY).run_once())
+                self.assertTrue(SourceSecurityRecheckJobs(engine, research,
+                    manifest_key=MANIFEST_KEY).run_once())
 
                 job = client.get(f"/source-security-jobs/{job_id}",
                                  headers=owner_headers)
@@ -86,6 +90,8 @@ class SourceSecurityWorkflowTests(unittest.TestCase):
                 self.assertEqual(payload["result"]["tools"]["bandit"]["status"],
                                  "completed")
                 self.assertTrue(payload["result"]["network_access_required"] is False)
+                self.assertIn("source_manifest_hmac_sha256", payload["result"])
+                self.assertNotIn("source_manifest_sha256", payload["result"])
                 self.assertTrue(all(observation["state"] == "reproduced_signal"
                     for observation in
                     payload["recheck"]["result"]["observations"]))
@@ -164,14 +170,26 @@ class SourceSecurityWorkflowTests(unittest.TestCase):
                 original = payload["result"]
                 eval_finding = next(item for item in original["findings"]
                     if item["rule_id"] == "source.python.dynamic_eval")
+                (project_folder / "notes.py").write_text(
+                    "NOTE = 'The source snapshot changed without changing app.py.'\n",
+                    encoding="utf-8")
+                changed_with_same_signal = recheck(research, "owned-fixture",
+                    original, manifest_key=MANIFEST_KEY)
+                unchanged_observation = next(item for item in
+                    changed_with_same_signal["observations"]
+                    if item["finding_id"] == eval_finding["id"])
+                self.assertEqual(unchanged_observation["state"],
+                                 "source_changed_unverified")
                 (project_folder / "app.py").write_text(
                     'DEBUG = False\ndef render(user_input):\n'
                     '    return user_input\n', encoding="utf-8")
-                changed = recheck(research, "owned-fixture", original)
+                changed = recheck(research, "owned-fixture", original,
+                                  manifest_key=MANIFEST_KEY)
                 self.assertTrue(changed["source_changed"])
                 observation = next(item for item in changed["observations"]
                     if item["finding_id"] == eval_finding["id"])
-                self.assertEqual(observation["state"], "not_reproduced")
+                self.assertEqual(observation["state"],
+                                 "source_changed_unverified")
             finally:
                 client.close()
                 engine.dispose()

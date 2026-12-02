@@ -72,13 +72,9 @@ an update does not overwrite the previously installed source. Run the same
 command again with a newly published release commit and digest to rebuild while preserving the
 database, accounts, targets, schedules, reports, and evidence.
 
-For a manual checkout:
-
-```bash
-git clone https://github.com/Chosenbrain-BBH/chosenbbh.git
-cd chosenbbh
-./install.sh --domain chosenbbh.example.com --email owner@example.com
-```
+`install.sh` intentionally refuses direct execution from an unverified checkout.
+Use the bootstrap command above so the requested immutable commit is fetched,
+checked, and bound to the installer before Docker receives build authority.
 
 ## First use
 
