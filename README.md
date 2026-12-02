@@ -43,7 +43,7 @@ published after each release together with the bootstrap SHA-256. Do not pipe a
 mutable branch directly into a shell.
 
 ```bash
-release_commit='8d7a7213c1e3493bc19a55e876251c97cd5566a1'
+release_commit='0dd9f8e669f84971308c46e47429ed102c20307b'
 bootstrap_sha256='1348a37f71659dcf655bbf8eb28b6947895a15346144c37915691463e57cb895'
 umask 077
 install_dir="$(mktemp -d /tmp/chosenbbh-install.XXXXXXXX)" || exit 1
@@ -162,7 +162,7 @@ owned-web job still exposed JSON and Markdown reports for five findings after
 its independent recheck; a fresh read-only source job and its independent proof
 both succeeded with one redacted finding; a monitoring schedule could be
 created, listed, and disabled; and a disposable reviewer invitation could be
-created, listed, and revoked. The release also passes all 90 automated backend
+created, listed, and revoked. The release also passes all 92 automated backend
 checks. This VPS exercise was isolated staging acceptance, not a switch of the
 existing production deployment.
 
