@@ -115,13 +115,9 @@ class OwnedWebProbeJobs:
             if stopped is not False:
                 return False
             conn.execute(update(jobs).where(jobs.c.state == "running",
-                jobs.c.lease_until <= now, jobs.c.attempts < 2).values(
-                state="queued", lease_token=None, lease_until=None,
-                error_code="lease_expired"))
-            conn.execute(update(jobs).where(jobs.c.state == "running",
-                jobs.c.lease_until <= now, jobs.c.attempts >= 2).values(
+                jobs.c.lease_until <= now).values(
                 state="failed", lease_token=None, lease_until=None,
-                finished_at=now, error_code="attempt_limit"))
+                finished_at=now, error_code="uncertain_network_activity"))
             row = conn.execute(select(jobs).where(jobs.c.state == "queued",
                 jobs.c.attempts < 2)
                 .order_by(jobs.c.created_at, jobs.c.id).with_for_update(skip_locked=True)
@@ -178,12 +174,29 @@ class OwnedWebProbeJobs:
                         jobs.c.lease_token == token,
                         jobs.c.lease_until > int(time.time()))).first() is not None
                     return target_is_active and stop_is_clear and lease_is_live
+            use_nuclei = nuclei_enabled()
+            built_in_budget = row["request_budget"] - (1 if use_nuclei else 0)
+            if built_in_budget < 1:
+                raise ValueError("Probe budget is too small for enabled tools")
             result = scan(origin, allowed_origin=origin,
-                          max_requests=row["request_budget"],
+                          max_requests=built_in_budget,
                           authorization_check=still_authorized)
-            result["tool_results"] = ([scan_nuclei(origin, allowed_origin=origin,
-                authorization_check=still_authorized)]
-                                      if nuclei_enabled() else [])
+            result["tool_results"] = ([scan_nuclei(
+                origin, allowed_origin=origin,
+                authorization_check=still_authorized)] if use_nuclei else [])
+            built_in_requests = result.get("requests")
+            tool_request_counts = [item.get("request_count")
+                for item in result["tool_results"] if isinstance(item, dict)]
+            if (type(built_in_requests) is not int
+                    or not 0 <= built_in_requests <= built_in_budget
+                    or any(type(value) is not int or value < 0
+                           for value in tool_request_counts)):
+                raise ValueError("Probe tools returned invalid request accounting")
+            total_requests = built_in_requests + sum(tool_request_counts)
+            if total_requests > row["request_budget"]:
+                raise ValueError("Probe tools exceeded the request budget")
+            result["requests"] = total_requests
+            result["budget"] = row["request_budget"]
             if len(json.dumps(result).encode("utf-8")) > 256_000:
                 raise ValueError("Probe result exceeds storage limit")
             state, error = "succeeded", None

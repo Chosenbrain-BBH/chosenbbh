@@ -134,7 +134,8 @@ def _read_file(root: Path, relative: str, indexed_sha1: str, available: int) -> 
             raise SecretSourceDemoFailed("Tracked source type or size exceeds bound")
         marker = (before.st_dev, before.st_ino, before.st_mode, before.st_nlink,
                   before.st_size, before.st_mtime_ns, before.st_ctime_ns)
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+                             | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as stream:
             opened = os.fstat(stream.fileno())
             if marker != (opened.st_dev, opened.st_ino, opened.st_mode,

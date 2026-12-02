@@ -10,13 +10,17 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from .bounded_http import request as bounded_request
 
 
+MAX_DISCOVERED_LINKS = 20
+MAX_QUERY_FIELDS = 8
+
+
 class _Links(HTMLParser):
     def __init__(self):
         super().__init__()
         self.urls = []
 
     def handle_starttag(self, tag, attrs):
-        if tag in {"a", "form"}:
+        if tag in {"a", "form"} and len(self.urls) < MAX_DISCOVERED_LINKS:
             values = dict(attrs)
             value = values.get("href" if tag == "a" else "action")
             if value:
@@ -24,6 +28,14 @@ class _Links(HTMLParser):
 
 
 REQUEST_DEADLINE_SECONDS = 5
+
+
+def _query_pairs(query):
+    try:
+        return parse_qsl(query, keep_blank_values=True,
+                         max_num_fields=MAX_QUERY_FIELDS)
+    except ValueError:
+        return None
 
 
 def scan(origin: str, *, allowed_origin: str, max_requests: int = 40,
@@ -42,13 +54,16 @@ def scan(origin: str, *, allowed_origin: str, max_requests: int = 40,
 
     def fetch(url, *, purpose="probe"):
         nonlocal count
-        if authorization_check is not None and not authorization_check():
-            raise PermissionError("Target authorization was revoked")
         target = urlsplit(urljoin(root + "/", url))
         if target.scheme != parsed.scheme or target.netloc != parsed.netloc:
             return None
         if count >= max_requests:
             return None
+        pairs = _query_pairs(target.query)
+        if pairs is None:
+            return None
+        if authorization_check is not None and not authorization_check():
+            raise PermissionError("Target authorization was revoked")
         count += 1
         try:
             status, headers, body = bounded_request(urlunsplit(target),
@@ -61,8 +76,7 @@ def scan(origin: str, *, allowed_origin: str, max_requests: int = 40,
         content_type = headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
         item = {"path": target.path, "status": status, "bytes": min(len(body), 65536),
                 "content_type": content_type, "purpose": purpose,
-                "query_parameters": sorted({key for key, _ in parse_qsl(
-                    target.query, keep_blank_values=True)})}
+                "query_parameters": sorted({key for key, _ in pairs})}
         observations.append(item)
         return status, headers, body[:65536]
 
@@ -85,8 +99,13 @@ def scan(origin: str, *, allowed_origin: str, max_requests: int = 40,
     links.feed(homepage[2].decode("utf-8", "replace"))
     seen = set()
     for link in links.urls:
+        if count >= max_requests:
+            break
         target = urlsplit(urljoin(root + "/", link))
         if target.scheme != parsed.scheme or target.netloc != parsed.netloc:
+            continue
+        pairs = _query_pairs(target.query)
+        if pairs is None:
             continue
         url = urlunsplit(target)
         if url in seen:
@@ -100,12 +119,14 @@ def scan(origin: str, *, allowed_origin: str, max_requests: int = 40,
                 and re.search(r'"(?:debug|internal_[^" ]+)"\s*:', body_text, re.I)):
             findings.append({"kind": "possible_information_disclosure", "path": target.path,
                              "evidence": "Public JSON includes debug or internal fields", "status": "suspected"})
-        for key, value in parse_qsl(target.query, keep_blank_values=True):
+        for key, value in pairs:
+            if count >= max_requests:
+                break
             def changed(replacement):
-                pairs = [(k, replacement if k == key else v)
-                         for k, v in parse_qsl(target.query, keep_blank_values=True)]
+                changed_pairs = [(k, replacement if k == key else v)
+                                 for k, v in pairs]
                 return urlunsplit((target.scheme, target.netloc, target.path,
-                                   urlencode(pairs), ""))
+                                   urlencode(changed_pairs), ""))
 
             marker = "cbbh_probe_8f7d"
             reflected = fetch(changed(f"<b>{marker}</b>"))

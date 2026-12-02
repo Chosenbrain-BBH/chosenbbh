@@ -30,6 +30,45 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class OwnedWebProbeTest(unittest.TestCase):
+    def test_hostile_link_queries_and_authorization_checks_stay_bounded(self):
+        class QueryHandler(BaseHTTPRequestHandler):
+            requests = 0
+
+            def do_GET(self):
+                type(self).requests += 1
+                query = "&".join(f"p{index}=x" for index in range(5000))
+                body = f'<a href="/search?{query}">large</a>'.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), QueryHandler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        origin = f"http://127.0.0.1:{server.server_port}"
+        authorization_checks = 0
+
+        def authorized():
+            nonlocal authorization_checks
+            authorization_checks += 1
+            return True
+
+        try:
+            report = scan(origin, allowed_origin=origin, max_requests=1,
+                          authorization_check=authorized)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+        self.assertEqual(report["requests"], 1)
+        self.assertEqual(QueryHandler.requests, 1)
+        self.assertLessEqual(authorization_checks, 5)
+
     def test_exact_origin_budget_and_no_redirect(self):
         Handler.requests = []
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

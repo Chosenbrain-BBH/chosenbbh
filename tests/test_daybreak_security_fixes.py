@@ -33,7 +33,9 @@ from chosenbbh.owned_web_recheck_jobs import (
     RECHECK_LEASE_SECONDS, OwnedWebRecheckJobs)
 from chosenbbh.owned_web_reports import markdown
 from chosenbbh.spending import Spending
-from chosenbbh.source_security_scan import SourceSecurityFailed, _bandit, scan
+from chosenbbh.source_security_scan import (
+    SourceSecurityFailed, _bandit, _read_regular, scan)
+from chosenbbh.source_security_reports import markdown as source_markdown
 from chosenbbh.source_projects import SourceProjects
 from chosenbbh.source_security_jobs import SourceSecurityJobs
 from chosenbbh.source_security_recheck_jobs import SourceSecurityRecheckJobs
@@ -143,13 +145,59 @@ class DaybreakSecurityFixTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             engine = self._engine(directory)
             accounts = Accounts(engine)
-            with patch("chosenbbh.accounts.password_matches", return_value=False) as matches:
+            owner_id = accounts.bootstrap_owner(
+                "target@example.test", "controlled-owner-password")
+            with patch("chosenbbh.accounts.time.sleep") as delay:
                 for index in range(15):
                     with self.assertRaises(AccessDenied):
                         accounts.login("target@example.test", "wrong-password-value",
                             source=f"198.51.100.{index + 1}")
-            self.assertEqual(matches.call_count, 10)
+                token = accounts.login("target@example.test",
+                    "controlled-owner-password", source="203.0.113.99")
+            self.assertEqual(accounts.authenticate(token)["id"], owner_id)
+            account_digest = hashlib.sha256(
+                b"account:target@example.test").hexdigest()
+            with engine.connect() as conn:
+                self.assertIsNone(conn.execute(select(login_limits.c.attempts).where(
+                    login_limits.c.key == account_digest)).scalar_one_or_none())
+            self.assertEqual(delay.call_count, 15)
             engine.dispose()
+
+    def test_regular_file_replacement_with_fifo_never_blocks_capture(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "source.py"
+            path.write_text("print('safe')\n")
+            before = path.stat()
+            path.unlink()
+            os.mkfifo(path)
+            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                started = time.monotonic()
+                with self.assertRaises(SourceSecurityFailed):
+                    _read_regular(descriptor, path.name, before)
+                self.assertLess(time.monotonic() - started, 1.0)
+            finally:
+                os.close(descriptor)
+
+    def test_source_report_neutralizes_repository_controlled_markup(self):
+        hostile = "<img src=x> [click](https://evil.invalid) `code`"
+        report = {
+            "title": "ChosenBBH source report", "project": hostile,
+            "source_folder": hostile, "job_id": "job", "scan_state": "succeeded",
+            "proof_state": "succeeded", "finding_count": 1,
+            "source_manifest_hmac_sha256": "a" * 64,
+            "scan_evidence_sha256": "b" * 64,
+            "proof_evidence_sha256": "c" * 64,
+            "limitations": [],
+            "findings": [{"number": 1, "category": "source", "rule_id": "rule",
+                "path": hostile, "line": 1, "proof_state": "reproduced"}],
+        }
+        document = source_markdown(report)
+        self.assertNotIn("<img", document)
+        self.assertNotIn("[click]", document)
+        self.assertNotIn("`code`", document)
+        self.assertIn("&#60;img", document)
 
     def test_successful_login_preserves_other_failures_from_same_source(self):
         with TemporaryDirectory() as directory:

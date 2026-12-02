@@ -71,6 +71,33 @@ def reserve_attempt(engine, identity, now, maximum=5):
             raise AccessDenied("Login unavailable; retry later")
 
 
+def record_failed_attempt(engine, identity, now):
+    """Record an account-wide failure without creating an account lockout."""
+    if type(identity) is not str or not 1 <= len(identity) <= 300:
+        return 1
+    key = digest(identity)
+    with engine.begin() as conn:
+        conn.execute(delete(login_limits).where(
+            login_limits.c.key == key,
+            login_limits.c.window_start <= now - 900))
+        dialect_insert = (postgres_insert if engine.dialect.name == "postgresql"
+                          else sqlite_insert)
+        conn.execute(dialect_insert(login_limits).values(
+            key=key, attempts=0, window_start=now).on_conflict_do_nothing(
+                index_elements=[login_limits.c.key]))
+        conn.execute(update(login_limits).where(
+            login_limits.c.key == key,
+            login_limits.c.attempts < 1000).values(
+                attempts=login_limits.c.attempts + 1))
+        return conn.execute(select(login_limits.c.attempts).where(
+            login_limits.c.key == key)).scalar_one()
+
+
+def delay_failed_attempt(engine, identity, now):
+    attempts = record_failed_attempt(engine, identity, now)
+    time.sleep(min(0.05 * attempts, 1.0))
+
+
 class Accounts:
     def __init__(self, engine, *, mfa_key=None, require_mfa=False):
         from .mfa import MultiFactor
@@ -212,37 +239,41 @@ class Accounts:
         # cannot lock the owner out from every other network merely by knowing
         # the normalized email address.
         reserve_attempt(self.engine, identity_key, now, 5)
-        # This finite account-wide window prevents distributed source rotation
-        # from bypassing password and MFA attempt limits.
-        reserve_attempt(self.engine, account_key, now, 10)
         with self.engine.connect() as conn:
             user = conn.execute(select(users).where(users.c.email == email)).mappings().first()
         valid = password_matches(password, user["password_hash"] if user else self.dummy_hash)
         if not user or not valid or not user["active"]:
+            delay_failed_attempt(self.engine, account_key, now)
             raise AccessDenied("Invalid credentials")
         token = secrets.token_urlsafe(32)
-        with self.engine.begin() as conn:
-            if conn.execute(update(users).where(users.c.id == user["id"], users.c.active.is_(True)).values(active=True)).rowcount != 1:
-                raise AccessDenied("Invalid credentials")
-            mfa_enabled = self.mfa.enabled(conn, user["id"])
-            verified = self.mfa.consume(conn, user["id"], otp, now, recovery_code=recovery_code)
-            # This successful request should not count against the shared source
-            # ceiling, but it must not erase failures against other accounts.
-            conn.execute(update(login_limits).where(
-                login_limits.c.key == digest(source_key),
-                login_limits.c.attempts > 0).values(
-                    attempts=login_limits.c.attempts - 1))
-            conn.execute(delete(login_limits).where(
-                login_limits.c.key == digest(identity_key)))
-            if verified or (not self.require_mfa and not mfa_enabled):
+        try:
+            with self.engine.begin() as conn:
+                if conn.execute(update(users).where(users.c.id == user["id"], users.c.active.is_(True)).values(active=True)).rowcount != 1:
+                    raise AccessDenied("Invalid credentials")
+                mfa_enabled = self.mfa.enabled(conn, user["id"])
+                verified = self.mfa.consume(conn, user["id"], otp, now,
+                                            recovery_code=recovery_code)
+                # This successful request should not count against the shared source
+                # ceiling, but it must not erase failures against other accounts.
+                conn.execute(update(login_limits).where(
+                    login_limits.c.key == digest(source_key),
+                    login_limits.c.attempts > 0).values(
+                        attempts=login_limits.c.attempts - 1))
                 conn.execute(delete(login_limits).where(
-                    login_limits.c.key == digest(account_key)))
-            lifetime = 600 if self.require_mfa and not verified else 3600
-            conn.execute(insert(sessions).values(digest=digest(token), user_id=user["id"],
-                expires_at=now + lifetime, revoked=False))
-            if verified:
-                conn.execute(insert(mfa_sessions).values(session_digest=digest(token), verified_at=now))
-            audit(conn, user["id"], "session_created", digest(token))
+                    login_limits.c.key == digest(identity_key)))
+                if verified or (not self.require_mfa and not mfa_enabled):
+                    conn.execute(delete(login_limits).where(
+                        login_limits.c.key == digest(account_key)))
+                lifetime = 600 if self.require_mfa and not verified else 3600
+                conn.execute(insert(sessions).values(digest=digest(token), user_id=user["id"],
+                    expires_at=now + lifetime, revoked=False))
+                if verified:
+                    conn.execute(insert(mfa_sessions).values(
+                        session_digest=digest(token), verified_at=now))
+                audit(conn, user["id"], "session_created", digest(token))
+        except AccessDenied:
+            delay_failed_attempt(self.engine, account_key, now)
+            raise
         return token
 
     def provision_private_device(self, owner_id, *, lifetime_seconds=7776000):

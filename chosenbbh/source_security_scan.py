@@ -108,8 +108,8 @@ def _read_regular(directory: int, name: str, before: os.stat_result) -> bytes:
         if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
                 or before.st_size < 0 or before.st_size > MAX_FILE_BYTES):
             raise SourceSecurityFailed("Source file type or size is unsupported")
-        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                             dir_fd=directory)
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+                             | os.O_NONBLOCK, dir_fd=directory)
         with os.fdopen(descriptor, "rb") as stream:
             opened = os.fstat(stream.fileno())
             marker = (before.st_dev, before.st_ino, before.st_size,

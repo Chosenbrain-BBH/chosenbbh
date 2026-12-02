@@ -74,7 +74,9 @@ def build(job: dict) -> dict:
 def _cell(value) -> str:
     if value is None:
         return "—"
-    return str(value).replace("|", "\\|").replace("\n", " ")
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    return "".join(f"&#{ord(character)};" if character in "\\`[]<>!|"
+                   else character for character in text)
 
 
 def markdown(report: dict) -> str:
@@ -84,6 +86,9 @@ def markdown(report: dict) -> str:
         for item in report["findings"]]
     table = "\n".join(rows) if rows else "| — | No candidate signals recorded | — | — | — |"
     limitations = "\n".join("- " + item for item in report["limitations"])
+    safe = {key: _cell(report.get(key)) for key in (
+        "title", "project", "source_folder", "job_id", "scan_state",
+        "proof_state", "source_manifest_hmac_sha256", "finding_count")}
     return """# {title}
 
 ## Assessment summary
@@ -110,6 +115,6 @@ def markdown(report: dict) -> str:
 ## Limitations
 
 {limitations_text}
-""".format(**report, table=table, scan_hash=report["scan_evidence_sha256"],
-           proof_hash=report["proof_evidence_sha256"] or "not available",
+""".format(**safe, table=table, scan_hash=_cell(report["scan_evidence_sha256"]),
+           proof_hash=_cell(report["proof_evidence_sha256"] or "not available"),
            limitations_text=limitations)
