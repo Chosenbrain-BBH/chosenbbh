@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 
 MAX_FILES = 20_000
@@ -158,7 +159,11 @@ def _capture(project: int, authorization_check=None) -> tuple[dict[str, bytes], 
     def capture_entry(directory: int, prefix: tuple[str, ...], entry) -> None:
         nonlocal total
         name = entry.name
-        if not name or name in {".", ".."} or "\x00" in name or len(name) > 240:
+        if (not name or name in {".", ".."} or len(name) > 240
+                or any(ord(character) < 32
+                       or 0x7f <= ord(character) <= 0x9f
+                       or unicodedata.category(character) == "Cf"
+                       for character in name)):
             raise SourceSecurityFailed("Unsafe source path encountered")
         relative = "/".join((*prefix, name))
         if len(relative) > 1000:

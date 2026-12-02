@@ -273,7 +273,7 @@ def assemble_scanner_runtime(engine, components: ScannerRuntimeComponents) -> di
         authenticate_current_sources=config.authenticate_current_sources,
         authenticate_completed_job=authenticate_completed_job)
     approval_store = OfflineScannerSubmissionApprovalStore(
-        config.approval_root, trust_key=config.approval_key,
+        config.approval_root, engine=engine, trust_key=config.approval_key,
         review_service=review_service)
 
     return {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import unicodedata
 
 
 def _digest(value) -> str:
@@ -75,7 +76,10 @@ def _cell(value) -> str:
     if value is None:
         return "—"
     text = str(value).replace("\r", " ").replace("\n", " ")
-    return "".join(f"&#{ord(character)};" if character in "\\`[]<>!|"
+    return "".join(f"&#{ord(character)};"
+                   if (character in "\\`[]<>!|" or ord(character) < 32
+                       or 0x7f <= ord(character) <= 0x9f
+                       or unicodedata.category(character) == "Cf")
                    else character for character in text)
 
 

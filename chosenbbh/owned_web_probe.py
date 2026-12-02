@@ -5,6 +5,7 @@ from __future__ import annotations
 from html.parser import HTMLParser
 import json
 import re
+import unicodedata
 from urllib.error import URLError
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from .bounded_http import request as bounded_request
@@ -32,8 +33,14 @@ REQUEST_DEADLINE_SECONDS = 5
 
 def _query_pairs(query):
     try:
-        return parse_qsl(query, keep_blank_values=True,
-                         max_num_fields=MAX_QUERY_FIELDS)
+        pairs = parse_qsl(query, keep_blank_values=True,
+                          max_num_fields=MAX_QUERY_FIELDS)
+        if any(any(ord(character) < 32
+                   or 0x7f <= ord(character) <= 0x9f
+                   or unicodedata.category(character) == "Cf"
+                   for character in key) for key, _ in pairs):
+            return None
+        return pairs
     except ValueError:
         return None
 
@@ -62,14 +69,14 @@ def scan(origin: str, *, allowed_origin: str, max_requests: int = 40,
         pairs = _query_pairs(target.query)
         if pairs is None:
             return None
-        if authorization_check is not None and not authorization_check():
-            raise PermissionError("Target authorization was revoked")
         count += 1
         try:
             status, headers, body = bounded_request(urlunsplit(target),
                 user_agent="ChosenBBH-OwnedFixture/1",
                 deadline_seconds=REQUEST_DEADLINE_SECONDS,
                 authorization_check=authorization_check)
+        except PermissionError:
+            raise
         except (URLError, TimeoutError, OSError) as exc:
             observations.append({"path": target.path, "error": type(exc).__name__})
             return None

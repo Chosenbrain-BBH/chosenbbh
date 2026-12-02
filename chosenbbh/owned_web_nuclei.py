@@ -107,6 +107,9 @@ def _run(argv: list[str], root: Path, *, timeout: int,
          authorization_check=None) -> subprocess.CompletedProcess:
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         try:
+            if (authorization_check is not None
+                    and not authorization_check()):
+                raise OwnedWebNucleiDenied("Target authorization was revoked")
             process = subprocess.Popen(  # nosec B603
                 argv, cwd=root, env=_environment(root),
                 stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
@@ -171,6 +174,8 @@ def scan(origin: str, *, allowed_origin: str, authorization_check=None) -> dict:
         template = root / "owned-status.yaml"
         template.write_text(TEMPLATE, encoding="utf-8")
         template.chmod(0o600)
+        if authorization_check is not None and not authorization_check():
+            raise OwnedWebNucleiDenied("Target authorization was revoked")
         result = _run([
             str(binary), "-u", target, "-t", str(template),
             "-duc", "-ni", "-nc", "-silent", "-jsonl", "-omit-raw",

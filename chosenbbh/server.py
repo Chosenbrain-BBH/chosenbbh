@@ -38,7 +38,7 @@ def _validate_scanner_runtime_bundle(runtime):
     return runtime
 
 
-def _validate_scanner_runtime_links(*, review_service, approval_store,
+def _validate_scanner_runtime_links(*, engine, review_service, approval_store,
                                     submission_worker, job_worker):
     """Reject a runtime whose verified-report path is split across stores.
 
@@ -58,6 +58,7 @@ def _validate_scanner_runtime_links(*, review_service, approval_store,
 
     if (type(review_service) is not ScannerReportReviewService
             or type(approval_store) is not OfflineScannerSubmissionApprovalStore
+            or approval_store.engine is not engine
             or approval_store.review_service is not review_service
             or submission_worker is not None and (
                 type(submission_worker) is not ScannerSubmissionWorker
@@ -131,6 +132,7 @@ def _instantiate_scanner_runtime_services(engine, runtime):
     method_review_store = arguments['method_review_store']
     grant_authority = arguments['grant_authority']
     _validate_scanner_runtime_links(
+        engine=engine,
         review_service=review_service,
         approval_store=approval_store,
         submission_worker=submission_worker,
@@ -379,6 +381,7 @@ def create_app(*, scanner_report_review_service=None,
                 'grant_authority']
         if scanner_job_worker is not None and runtime_services is None:
             _validate_scanner_runtime_links(
+                engine=engine,
                 review_service=scanner_report_review_service,
                 approval_store=scanner_submission_approval_store,
                 submission_worker=scanner_submission_worker,

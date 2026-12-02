@@ -18,6 +18,9 @@ from pathlib import Path
 import re
 import stat
 
+from sqlalchemy import select
+
+from .database import sessions, users
 from .scanner_hackerone_submission import (
     ScannerHackerOneSubmissionHeld,
     build_scanner_hackerone_request_draft,
@@ -39,7 +42,8 @@ _FIELDS = frozenset({"title", "impact", "severity_rating", "weakness_id"})
 _BODY_KEYS = frozenset({
     "profile", "approval_id", "owner_id", "route_id", "review_sha256",
     "request_sha256", "report_content_sha256", "request_fields",
-    "created_at", "expires_at", "approved_by", "approval_sha256",
+    "created_at", "expires_at", "approved_by", "session_digest",
+    "approval_sha256",
 })
 _RECORD_KEYS = _BODY_KEYS | {"mac_sha256"}
 _ATTEMPT_KEYS = frozenset({
@@ -193,9 +197,10 @@ class OfflineScannerSubmissionApprovalStore:
     credentials. Reuse of an approval never renews its expiry.
     """
 
-    def __init__(self, private_root: Path, *, trust_key: bytes,
+    def __init__(self, private_root: Path, *, engine, trust_key: bytes,
                  review_service: ScannerReportReviewService):
         if (not isinstance(private_root, Path) or not private_root.is_absolute()
+                or engine is None
                 or type(trust_key) is not bytes or len(trust_key) != 32
                 or type(review_service) is not ScannerReportReviewService):
             raise ScannerSubmissionApprovalHeld(
@@ -211,6 +216,7 @@ class OfflineScannerSubmissionApprovalStore:
             raise ScannerSubmissionApprovalHeld("Owner-private approval root required")
         self.private_root = private_root
         self._root_identity = (info.st_dev, info.st_ino)
+        self.engine = engine
         self._key = trust_key
         self.review_service = review_service
 
@@ -282,6 +288,23 @@ class OfflineScannerSubmissionApprovalStore:
         except Exception as exc:
             raise ScannerSubmissionApprovalHeld("Current verified review unavailable") from exc
 
+    def _active_owner_session(self, owner_id: str, session_digest: str,
+                              current: datetime) -> None:
+        owner_id = _identifier(owner_id)
+        session_digest = _sha(session_digest)
+        with self.engine.connect() as conn:
+            active = conn.execute(select(sessions.c.digest).select_from(
+                sessions.join(users, sessions.c.user_id == users.c.id)).where(
+                    sessions.c.digest == session_digest,
+                    sessions.c.user_id == owner_id,
+                    sessions.c.revoked.is_(False),
+                    sessions.c.expires_at > int(current.timestamp()),
+                    users.c.role == "owner",
+                    users.c.active.is_(True))).first()
+        if active is None:
+            raise ScannerSubmissionApprovalHeld(
+                "Approval requires its current authenticated owner session")
+
     @staticmethod
     def _request(review: dict, fields: dict, current: datetime):
         try:
@@ -295,12 +318,15 @@ class OfflineScannerSubmissionApprovalStore:
     def approve(self, actor: dict, route_id: str, *, review_sha256: str,
                 request_sha256: str, title: str, impact: str,
                 severity_rating: str, weakness_id: int | None = None,
+                session_digest: str,
                 now: datetime | None = None) -> StoredScannerSubmissionApproval:
         """Record one exact owner confirmation after reloading its preview."""
         current = _utc(now)
         if type(actor) is not dict or actor.get("role") != "owner":
             raise ScannerSubmissionApprovalHeld("Authenticated owner approval required")
         owner_id = _identifier(actor.get("id"))
+        session_digest = _sha(session_digest)
+        self._active_owner_session(owner_id, session_digest, current)
         route_id = _sha(route_id)
         expected_review = _sha(review_sha256)
         expected_request = _sha(request_sha256)
@@ -317,13 +343,15 @@ class OfflineScannerSubmissionApprovalStore:
         if not created_at < expires_at:
             raise ScannerSubmissionApprovalHeld("Verified report review expired")
         approval_id = _digest({"owner_id": owner_id, "route_id": route_id,
-            "review_sha256": expected_review, "request_sha256": expected_request})
+            "review_sha256": expected_review, "request_sha256": expected_request,
+            "session_digest": session_digest})
         body = {"profile": PROFILE, "approval_id": approval_id,
             "owner_id": owner_id, "route_id": route_id,
             "review_sha256": expected_review, "request_sha256": expected_request,
             "report_content_sha256": review["report_content_sha256"],
             "request_fields": fields, "created_at": created_at,
-            "expires_at": expires_at, "approved_by": owner_id}
+            "expires_at": expires_at, "approved_by": owner_id,
+            "session_digest": session_digest}
         body["approval_sha256"] = _digest(body)
         record = {**body, "mac_sha256": self._mac(body)}
         raw = _canonical(record)
@@ -423,14 +451,18 @@ class OfflineScannerSubmissionApprovalStore:
                 or saved["expires_at"] - saved["created_at"] > 600
                 or type(saved["route_id"]) is not str
                 or _SHA.fullmatch(saved["route_id"]) is None
+                or type(saved["session_digest"]) is not str
+                or _SHA.fullmatch(saved["session_digest"]) is None
                 or type(saved["request_fields"]) is not dict
                 or set(saved["request_fields"]) != _FIELDS):
             raise ScannerSubmissionApprovalHeld("Approval is invalid, stale, or expired")
         for key in ("review_sha256", "request_sha256", "report_content_sha256"):
             _sha(saved[key])
+        self._active_owner_session(owner_id, saved["session_digest"], current)
         if _digest({"owner_id": owner_id, "route_id": saved["route_id"],
                 "review_sha256": saved["review_sha256"],
-                "request_sha256": saved["request_sha256"]}) != approval_id:
+                "request_sha256": saved["request_sha256"],
+                "session_digest": saved["session_digest"]}) != approval_id:
             raise ScannerSubmissionApprovalHeld("Approval identity changed")
         self._finish_published_stage(directory_fd, approval_id)
         return saved

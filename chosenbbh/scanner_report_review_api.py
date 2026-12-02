@@ -22,6 +22,7 @@ from .scanner_submission_approval_store import (
 from .scanner_hackerone_outcomes import (
     ScannerHackerOneOutcomeHeld, ScannerHackerOneOutcomeReader,
 )
+from .accounts import digest
 
 
 class SubmissionPreviewInput(BaseModel):
@@ -43,7 +44,8 @@ class SubmissionApprovalInput(SubmissionPreviewInput):
 
 def install_routes(app, actor, service: ScannerReportReviewService | None,
                    approval_store: OfflineScannerSubmissionApprovalStore | None = None,
-                   outcome_reader: ScannerHackerOneOutcomeReader | None = None):
+                   outcome_reader: ScannerHackerOneOutcomeReader | None = None,
+                   token=None):
     if service is not None and type(service) is not ScannerReportReviewService:
         raise ValueError("Trusted scanner report review service required")
     if (approval_store is not None
@@ -140,7 +142,7 @@ def install_routes(app, actor, service: ScannerReportReviewService | None,
 
     @app.post("/scanner/report-reviews/{route_id}/approve-submission")
     def approve_submission(route_id: str, body: SubmissionApprovalInput,
-                           user=Depends(actor)):
+                           user=Depends(actor), access_token=Depends(token)):
         """Record an expiring one-use owner approval; do not submit here."""
         if service is None or approval_store is None:
             raise HTTPException(
@@ -161,7 +163,8 @@ def install_routes(app, actor, service: ScannerReportReviewService | None,
                 review_sha256=body.review_sha256,
                 request_sha256=body.request_sha256, title=body.title,
                 impact=body.impact, severity_rating=body.severity_rating,
-                weakness_id=body.weakness_id)
+                weakness_id=body.weakness_id,
+                session_digest=digest(access_token))
             return {"profile": "scanner_submission_approval_receipt_v1",
                 "approval_id": stored.approval_id,
                 "request_sha256": stored.request_sha256,

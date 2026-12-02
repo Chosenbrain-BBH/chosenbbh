@@ -290,6 +290,7 @@ def create_api(engine, *, require_tls=True, mfa_key=None, require_mfa=False, not
     from .scanner_submission_approval_store import OfflineScannerSubmissionApprovalStore
     if (scanner_submission_approval_store is not None
             and (type(scanner_submission_approval_store) is not OfflineScannerSubmissionApprovalStore
+                 or scanner_submission_approval_store.engine is not engine
                  or scanner_submission_approval_store.review_service
                     is not scanner_report_review_service)):
         raise ValueError('Scanner approval store must use the current report review service')
@@ -377,7 +378,7 @@ def create_api(engine, *, require_tls=True, mfa_key=None, require_mfa=False, not
     install_report_checkpoint_routes(app, engine, actor, report_delivery_configuration)
     from .scanner_report_review_api import install_routes as install_scanner_report_review_routes
     install_scanner_report_review_routes(app, actor, scanner_report_review_service,
-        scanner_submission_approval_store, scanner_outcome_reader)
+        scanner_submission_approval_store, scanner_outcome_reader, token)
     from .scanner_authorization_api import install_routes as install_scanner_authorization_routes
     install_scanner_authorization_routes(app, engine, actor, token,
         scanner_method_review_store, scanner_grant_authority)

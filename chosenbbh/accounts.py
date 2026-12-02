@@ -2,10 +2,11 @@
 import hashlib
 import hmac
 import secrets
+import threading
 import time
 import uuid
 
-from sqlalchemy import select, insert, update, delete
+from sqlalchemy import select, insert, update, delete, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
@@ -16,6 +17,10 @@ from .database import (users, invitations, invitation_revocations, sessions,
 
 class AccessDenied(ValueError):
     pass
+
+
+_PASSWORD_WORK_SLOTS = threading.BoundedSemaphore(4)
+_MAX_LOGIN_LIMIT_ROWS = 1000
 
 
 def digest(token):
@@ -60,7 +65,13 @@ def reserve_attempt(engine, identity, now, maximum=5):
         raise ValueError("Invalid login attempt limit")
     key = digest(identity)
     with engine.begin() as conn:
-        conn.execute(delete(login_limits).where(login_limits.c.key == key, login_limits.c.window_start <= now - 900))
+        conn.execute(delete(login_limits).where(
+            login_limits.c.window_start <= now - 900))
+        existing = conn.execute(select(login_limits.c.key).where(
+            login_limits.c.key == key)).first()
+        if (existing is None and conn.execute(select(func.count()).select_from(
+                login_limits)).scalar_one() >= _MAX_LOGIN_LIMIT_ROWS):
+            raise AccessDenied("Login unavailable; retry later")
         dialect_insert = postgres_insert if engine.dialect.name == "postgresql" else sqlite_insert
         conn.execute(dialect_insert(login_limits).values(key=key, attempts=0, window_start=now)
             .on_conflict_do_nothing(index_elements=[login_limits.c.key]))
@@ -78,8 +89,12 @@ def record_failed_attempt(engine, identity, now):
     key = digest(identity)
     with engine.begin() as conn:
         conn.execute(delete(login_limits).where(
-            login_limits.c.key == key,
             login_limits.c.window_start <= now - 900))
+        existing = conn.execute(select(login_limits.c.key).where(
+            login_limits.c.key == key)).first()
+        if (existing is None and conn.execute(select(func.count()).select_from(
+                login_limits)).scalar_one() >= _MAX_LOGIN_LIMIT_ROWS):
+            return 1
         dialect_insert = (postgres_insert if engine.dialect.name == "postgresql"
                           else sqlite_insert)
         conn.execute(dialect_insert(login_limits).values(
@@ -120,15 +135,19 @@ class Accounts:
     def invite(self, actor, email, role):
         if actor["role"] != "owner" or role not in {"researcher", "reviewer"}:
             raise AccessDenied("Only owners can invite researchers or reviewers")
+        email = normalize_email(email)
         token = secrets.token_urlsafe(32)
         with self.engine.begin() as conn:
-            conn.execute(insert(invitations).values(digest=digest(token), email=normalize_email(email),
+            if conn.execute(select(users.c.id).where(
+                    users.c.email == email)).first() is not None:
+                raise AccessDenied("An account already exists for this email")
+            conn.execute(insert(invitations).values(digest=digest(token), email=email,
                 role=role, expires_at=int(time.time()) + 86400, consumed=False, created_by=actor["id"]))
             audit(conn, actor["id"], "invitation_created", digest(token))
             from .team_notifications import record as notify_team
             notify_team(conn, actor["id"], kind="team_invitation_created",
                 title="Team invitation created",
-                body=f"{normalize_email(email)} was invited as {role}.",
+                body=f"{email} was invited as {role}.",
                 reference=digest(token))
         return token
 
@@ -183,13 +202,27 @@ class Accounts:
 
     def register(self, token, email, password):
         email = normalize_email(email)
-        with self.engine.connect() as conn:
-            available = conn.execute(select(invitations).where(invitations.c.digest == digest(token),
+        token_digest = digest(token)
+        now = int(time.time())
+        reserve_attempt(self.engine, "registration:" + token_digest, now, 3)
+        duplicate = False
+        with self.engine.begin() as conn:
+            available = conn.execute(select(invitations).where(invitations.c.digest == token_digest,
                 invitations.c.email == email, invitations.c.consumed.is_(False),
-                invitations.c.expires_at > int(time.time()),
+                invitations.c.expires_at > now,
                 ~select(invitation_revocations.c.digest).where(
                     invitation_revocations.c.digest == invitations.c.digest).exists())).first()
+            if available and conn.execute(select(users.c.id).where(
+                    users.c.email == email)).first() is not None:
+                claimed = conn.execute(update(invitations).where(
+                    invitations.c.digest == token_digest,
+                    invitations.c.email == email,
+                    invitations.c.consumed.is_(False),
+                    invitations.c.expires_at > now).values(consumed=True))
+                duplicate = claimed.rowcount == 1
         if not available:
+            raise AccessDenied("Invitation is invalid or unavailable")
+        if duplicate:
             raise AccessDenied("Invitation is invalid or unavailable")
         encoded = password_hash(password)
         identifier = str(uuid.uuid4())
@@ -197,31 +230,38 @@ class Accounts:
             with self.engine.begin() as conn:
                 # Lock before re-reading revocation after password hashing. Whichever
                 # transaction acquires this invitation first determines acceptance.
-                conn.execute(update(invitations).where(invitations.c.digest == digest(token))
+                conn.execute(update(invitations).where(invitations.c.digest == token_digest)
                     .values(consumed=invitations.c.consumed))
                 revoked = conn.execute(select(invitation_revocations.c.digest).where(
-                    invitation_revocations.c.digest == digest(token))).first()
+                    invitation_revocations.c.digest == token_digest)).first()
                 if revoked:
                     raise AccessDenied("Invitation is invalid or unavailable")
-                invitation = conn.execute(select(invitations).where(invitations.c.digest == digest(token))).mappings().first()
+                invitation = conn.execute(select(invitations).where(invitations.c.digest == token_digest)).mappings().first()
                 if not invitation or invitation["email"] != email:
                     raise AccessDenied("Invitation is invalid or unavailable")
-                claimed = conn.execute(update(invitations).where(invitations.c.digest == digest(token),
+                claimed = conn.execute(update(invitations).where(invitations.c.digest == token_digest,
                     invitations.c.consumed.is_(False), invitations.c.expires_at > int(time.time())).values(consumed=True))
                 if claimed.rowcount != 1:
                     raise AccessDenied("Invitation is invalid or unavailable")
                 conn.execute(insert(users).values(id=identifier, email=email, password_hash=encoded,
                     role=invitation["role"], active=True))
                 conn.execute(insert(team_memberships).values(user_id=identifier,
-                    owner_id=invitation['created_by'], invitation_digest=digest(token),
+                    owner_id=invitation['created_by'], invitation_digest=token_digest,
                     active=True, created_at=int(time.time()), revoked_at=None))
-                audit(conn, identifier, "invitation_accepted", digest(token))
+                audit(conn, identifier, "invitation_accepted", token_digest)
                 from .team_notifications import record as notify_team
                 notify_team(conn, invitation["created_by"], kind="team_member_joined",
                     title="Team member joined",
                     body=f"{email} joined as {invitation['role']}.",
                     reference=identifier)
         except IntegrityError as exc:
+            with self.engine.begin() as conn:
+                if conn.execute(select(users.c.id).where(
+                        users.c.email == email)).first() is not None:
+                    conn.execute(update(invitations).where(
+                        invitations.c.digest == token_digest,
+                        invitations.c.email == email,
+                        invitations.c.consumed.is_(False)).values(consumed=True))
             raise AccessDenied("Invitation is invalid or unavailable") from exc
         return identifier
 
@@ -234,6 +274,8 @@ class Accounts:
         source_key = "source:" + source
         identity_key = "source-identity:" + source + ":" + email
         account_key = "account:" + email
+        global_key = "global-login-work"
+        reserve_attempt(self.engine, global_key, now, 200)
         reserve_attempt(self.engine, source_key, now, 20)
         # Bind the narrow account bucket to the request source. A remote caller
         # cannot lock the owner out from every other network merely by knowing
@@ -241,7 +283,13 @@ class Accounts:
         reserve_attempt(self.engine, identity_key, now, 5)
         with self.engine.connect() as conn:
             user = conn.execute(select(users).where(users.c.email == email)).mappings().first()
-        valid = password_matches(password, user["password_hash"] if user else self.dummy_hash)
+        if not _PASSWORD_WORK_SLOTS.acquire(blocking=False):
+            raise AccessDenied("Login unavailable; retry later")
+        try:
+            valid = password_matches(
+                password, user["password_hash"] if user else self.dummy_hash)
+        finally:
+            _PASSWORD_WORK_SLOTS.release()
         if not user or not valid or not user["active"]:
             delay_failed_attempt(self.engine, account_key, now)
             raise AccessDenied("Invalid credentials")
@@ -257,6 +305,10 @@ class Accounts:
                 # ceiling, but it must not erase failures against other accounts.
                 conn.execute(update(login_limits).where(
                     login_limits.c.key == digest(source_key),
+                    login_limits.c.attempts > 0).values(
+                        attempts=login_limits.c.attempts - 1))
+                conn.execute(update(login_limits).where(
+                    login_limits.c.key == digest(global_key),
                     login_limits.c.attempts > 0).values(
                         attempts=login_limits.c.attempts - 1))
                 conn.execute(delete(login_limits).where(

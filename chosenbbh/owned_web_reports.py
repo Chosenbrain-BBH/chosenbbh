@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import unicodedata
 
 
 def _digest(value) -> str:
@@ -81,7 +82,12 @@ def _cell(value) -> str:
         return "—"
     value = str(value).replace("\r", " ").replace("\n", " ")
     dangerous = "\\`[]<>!|"
-    return value.translate({ord(char): f"&#{ord(char)};" for char in dangerous})
+    return "".join(
+        f"&#{ord(character)};"
+        if (character in dangerous or ord(character) < 32
+            or 0x7f <= ord(character) <= 0x9f
+            or unicodedata.category(character) == "Cf")
+        else character for character in value)
 
 
 def markdown(report: dict) -> str:

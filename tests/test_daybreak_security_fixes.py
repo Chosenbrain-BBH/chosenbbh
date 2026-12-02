@@ -13,25 +13,26 @@ import unittest
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-from sqlalchemy import insert, select, update
+from sqlalchemy import insert, select, update, func
 
-from chosenbbh.accounts import Accounts, AccessDenied
+from chosenbbh.accounts import Accounts, AccessDenied, digest
 from chosenbbh.api import create_api
 from chosenbbh.authorized_targets import AuthorizedTargets
 from chosenbbh.control import ControlStore
-from chosenbbh.database import (initialize_database, make_engine, users,
+from chosenbbh.database import (initialize_database, make_engine, users, invitations,
     system_controls, emergency_stop_locks, login_limits, owned_web_probe_jobs,
     owned_web_recheck_jobs, source_security_jobs,
     source_security_recheck_jobs, target_authorization_expiries)
 from chosenbbh.http_limits import RequestBodyLimitMiddleware
 from chosenbbh.jobs import ResearchQueue
 from chosenbbh.research import RepositoryGrant
-from chosenbbh.owned_web_probe import scan as web_scan
+from chosenbbh.owned_web_probe import scan as web_scan, _query_pairs
 from chosenbbh.owned_web_probe_jobs import PROBE_LEASE_SECONDS, OwnedWebProbeJobs
 from chosenbbh.owned_web_recheck import recheck as web_recheck
 from chosenbbh.owned_web_recheck_jobs import (
     RECHECK_LEASE_SECONDS, OwnedWebRecheckJobs)
 from chosenbbh.owned_web_reports import markdown
+from chosenbbh.owned_web_nuclei import OwnedWebNucleiDenied, _run as run_nuclei
 from chosenbbh.spending import Spending
 from chosenbbh.source_security_scan import (
     SourceSecurityFailed, _bandit, _read_regular, scan)
@@ -39,6 +40,8 @@ from chosenbbh.source_security_reports import markdown as source_markdown
 from chosenbbh.source_projects import SourceProjects
 from chosenbbh.source_security_jobs import SourceSecurityJobs
 from chosenbbh.source_security_recheck_jobs import SourceSecurityRecheckJobs
+from chosenbbh.scanner_submission_approval_store import (
+    OfflineScannerSubmissionApprovalStore, ScannerSubmissionApprovalHeld)
 from chosenbbh.teams import Teams
 
 
@@ -163,6 +166,71 @@ class DaybreakSecurityFixTests(unittest.TestCase):
             self.assertEqual(delay.call_count, 15)
             engine.dispose()
 
+    def test_rotating_sources_and_accounts_have_bounded_password_work_and_state(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            with patch("chosenbbh.accounts.password_matches",
+                       return_value=False) as matches, patch(
+                       "chosenbbh.accounts.time.sleep"):
+                for index in range(220):
+                    with self.assertRaises(AccessDenied):
+                        accounts.login(f"missing{index}@example.test", "wrong-password-value",
+                            source=f"198.51.{index // 250}.{index % 250 + 1}")
+            self.assertEqual(matches.call_count, 200)
+            with engine.connect() as conn:
+                self.assertLessEqual(conn.execute(select(
+                    func.count()).select_from(
+                        login_limits)).scalar_one(), 601)
+            engine.dispose()
+
+    def test_existing_account_cannot_receive_reusable_registration_work(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            owner_id = accounts.bootstrap_owner(
+                "owner@example.test", "controlled-owner-password")
+            owner = {"id": owner_id, "role": "owner"}
+            with self.assertRaises(AccessDenied):
+                accounts.invite(owner, "owner@example.test", "reviewer")
+
+            token = "controlled-invitation-token-for-regression"
+            with engine.begin() as conn:
+                conn.execute(insert(invitations).values(
+                    digest=digest(token), email="owner@example.test",
+                    role="reviewer", expires_at=int(time.time()) + 600,
+                    consumed=False, created_by=owner_id))
+            with patch("chosenbbh.accounts.password_hash") as password_work:
+                with self.assertRaises(AccessDenied):
+                    accounts.register(token, "owner@example.test",
+                                      "controlled-reviewer-password")
+                with self.assertRaises(AccessDenied):
+                    accounts.register(token, "owner@example.test",
+                                      "controlled-reviewer-password")
+            password_work.assert_not_called()
+            with engine.connect() as conn:
+                self.assertTrue(conn.execute(select(invitations.c.consumed).where(
+                    invitations.c.digest == digest(token))).scalar_one())
+            engine.dispose()
+
+    def test_submission_approval_session_binding_fails_after_logout(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            owner_id = accounts.bootstrap_owner(
+                "owner@example.test", "controlled-owner-password")
+            token = accounts.login("owner@example.test",
+                                   "controlled-owner-password")
+            actor = accounts.authenticate(token)
+            store = object.__new__(OfflineScannerSubmissionApprovalStore)
+            store.engine = engine
+            current = datetime.now(timezone.utc)
+            store._active_owner_session(owner_id, digest(token), current)
+            accounts.logout(token, actor)
+            with self.assertRaises(ScannerSubmissionApprovalHeld):
+                store._active_owner_session(owner_id, digest(token), current)
+            engine.dispose()
+
     def test_regular_file_replacement_with_fifo_never_blocks_capture(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -181,7 +249,7 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                 os.close(descriptor)
 
     def test_source_report_neutralizes_repository_controlled_markup(self):
-        hostile = "<img src=x> [click](https://evil.invalid) `code`"
+        hostile = "<img src=x> [click](https://evil.invalid) `code`\x1b\u202e"
         report = {
             "title": "ChosenBBH source report", "project": hostile,
             "source_folder": hostile, "job_id": "job", "scan_state": "succeeded",
@@ -198,6 +266,33 @@ class DaybreakSecurityFixTests(unittest.TestCase):
         self.assertNotIn("[click]", document)
         self.assertNotIn("`code`", document)
         self.assertIn("&#60;img", document)
+        self.assertNotIn("\x1b", document)
+        self.assertNotIn("\u202e", document)
+        self.assertIn("&#27;", document)
+        self.assertIn("&#8238;", document)
+
+    def test_source_capture_rejects_control_characters_in_filenames(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            project.mkdir()
+            (project / "unsafe\x1b.py").write_text("value = 1\n")
+            with self.assertRaises(SourceSecurityFailed):
+                scan(root, "project",
+                     manifest_key='source-security-test-key-0000000000000001')
+
+    def test_query_parameter_names_reject_invisible_control_characters(self):
+        self.assertIsNone(_query_pairs("safe%1bname=value"))
+        self.assertIsNone(_query_pairs("safe%E2%80%AEname=value"))
+        self.assertEqual(_query_pairs("safe_name=value"), [("safe_name", "value")])
+
+    def test_nuclei_never_launches_after_authorization_revocation(self):
+        with TemporaryDirectory() as directory, patch(
+                "chosenbbh.owned_web_nuclei.subprocess.Popen") as process:
+            with self.assertRaises(OwnedWebNucleiDenied):
+                run_nuclei(["/usr/bin/false"], Path(directory), timeout=1,
+                           authorization_check=lambda: False)
+            process.assert_not_called()
 
     def test_successful_login_preserves_other_failures_from_same_source(self):
         with TemporaryDirectory() as directory:
@@ -821,7 +916,8 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                          manifest_key='source-security-test-key-0000000000000001')
 
     def test_markdown_report_neutralizes_target_controlled_markup(self):
-        hostile = "q`) <img src=https://evil.invalid/x> ![x](https://evil.invalid/y)"
+        hostile = ("q`) <img src=https://evil.invalid/x> "
+                   "![x](https://evil.invalid/y)\x1b\u202e")
         report = {
             "title": "ChosenBBH report", "origin": "http://127.0.0.1:8080",
             "job_id": "job", "scan_state": "succeeded", "proof_state": "succeeded",
@@ -839,6 +935,10 @@ class DaybreakSecurityFixTests(unittest.TestCase):
         self.assertNotIn("![", document)
         self.assertNotIn("`)", document)
         self.assertIn("&#60;img", document)
+        self.assertNotIn("\x1b", document)
+        self.assertNotIn("\u202e", document)
+        self.assertIn("&#27;", document)
+        self.assertIn("&#8238;", document)
 
     def test_worker_leases_exceed_their_worst_case_request_time(self):
         self.assertGreater(PROBE_LEASE_SECONDS, 40 * 5 + 30)
