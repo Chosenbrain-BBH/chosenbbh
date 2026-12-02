@@ -221,8 +221,14 @@ class Accounts:
             if conn.execute(update(users).where(users.c.id == user["id"], users.c.active.is_(True)).values(active=True)).rowcount != 1:
                 raise AccessDenied("Invalid credentials")
             verified = self.mfa.consume(conn, user["id"], otp, now, recovery_code=recovery_code)
-            conn.execute(delete(login_limits).where(login_limits.c.key.in_([
-                digest(source_key), digest(identity_key)])))
+            # This successful request should not count against the shared source
+            # ceiling, but it must not erase failures against other accounts.
+            conn.execute(update(login_limits).where(
+                login_limits.c.key == digest(source_key),
+                login_limits.c.attempts > 0).values(
+                    attempts=login_limits.c.attempts - 1))
+            conn.execute(delete(login_limits).where(
+                login_limits.c.key == digest(identity_key)))
             lifetime = 600 if self.require_mfa and not verified else 3600
             conn.execute(insert(sessions).values(digest=digest(token), user_id=user["id"],
                 expires_at=now + lifetime, revoked=False))

@@ -130,10 +130,11 @@ class SourceSecurityRecheckJobs:
                     finished_at=int(time.time()), lease_token=None,
                     lease_until=None))
             if changed == 1:
-                reproduced = (sum(1 for item in result.get("observations", [])
+                observations = (result.get("observations", [])
+                    if isinstance(result, dict) else [])
+                reproduced = sum(1 for item in observations
                     if isinstance(item, dict)
                     and item.get("state") == "reproduced_signal")
-                    if isinstance(result, dict) else 0)
                 notify_team(conn, row["owner_id"],
                     kind="source_proof_completed" if state == "succeeded"
                          else "source_proof_failed",

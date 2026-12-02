@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ from chosenbbh.api import create_api
 from chosenbbh.authorized_targets import AuthorizedTargets
 from chosenbbh.control import ControlStore
 from chosenbbh.database import (initialize_database, make_engine, users,
-    system_controls, emergency_stop_locks, owned_web_probe_jobs,
+    system_controls, emergency_stop_locks, login_limits, owned_web_probe_jobs,
     owned_web_recheck_jobs, source_security_jobs,
     source_security_recheck_jobs)
 from chosenbbh.http_limits import RequestBodyLimitMiddleware
@@ -28,7 +29,8 @@ from chosenbbh.research import RepositoryGrant
 from chosenbbh.owned_web_probe import scan as web_scan
 from chosenbbh.owned_web_probe_jobs import PROBE_LEASE_SECONDS, OwnedWebProbeJobs
 from chosenbbh.owned_web_recheck import recheck as web_recheck
-from chosenbbh.owned_web_recheck_jobs import RECHECK_LEASE_SECONDS
+from chosenbbh.owned_web_recheck_jobs import (
+    RECHECK_LEASE_SECONDS, OwnedWebRecheckJobs)
 from chosenbbh.owned_web_reports import markdown
 from chosenbbh.spending import Spending
 from chosenbbh.source_security_scan import SourceSecurityFailed, _bandit, scan
@@ -135,6 +137,30 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                         accounts.login(f"missing{index}@example.test", "wrong-password-value",
                                        source="198.51.100.7")
             self.assertEqual(matches.call_count, 20)
+            engine.dispose()
+
+    def test_successful_login_preserves_other_failures_from_same_source(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            accounts.bootstrap_owner(
+                "owner@example.test", "controlled-owner-password")
+            source = "198.51.100.8"
+            with patch("chosenbbh.accounts.password_matches",
+                       side_effect=lambda password, _: password ==
+                       "controlled-owner-password"):
+                for index in range(3):
+                    with self.assertRaises(AccessDenied):
+                        accounts.login(f"missing{index}@example.test",
+                            "wrong-password-value", source=source)
+                accounts.login("owner@example.test",
+                    "controlled-owner-password", source=source)
+            source_digest = hashlib.sha256(
+                ("source:" + source).encode()).hexdigest()
+            with engine.connect() as conn:
+                attempts = conn.execute(select(login_limits.c.attempts).where(
+                    login_limits.c.key == source_digest)).scalar_one()
+            self.assertEqual(attempts, 3)
             engine.dispose()
 
     def test_remote_failures_cannot_lock_owner_out_from_another_source(self):
@@ -467,6 +493,76 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                     source_security_recheck_jobs.c.scan_job_id == job_id)).one()
             self.assertEqual(tuple(row),
                              ('cancelled', None, 'emergency_stop'))
+            engine.dispose()
+
+    def test_failed_owned_web_recheck_commits_terminal_state(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            owner_id = accounts.bootstrap_owner(
+                'owner@example.test', 'controlled-owner-password')
+            owner = {'id': owner_id, 'email': 'owner@example.test',
+                     'role': 'owner'}
+            target = AuthorizedTargets(engine).create_private(owner,
+                label='Owned fixture', origin='http://127.0.0.1:9',
+                authorization_reference='Owner-controlled test target')
+            job_id = '00000000-0000-0000-0000-000000000097'
+            with engine.begin() as conn:
+                conn.execute(insert(owned_web_probe_jobs).values(
+                    id=job_id, owner_id=owner_id, origin=target['origin'],
+                    state='succeeded', attempts=1, created_at=1,
+                    started_at=1, finished_at=2, request_budget=40,
+                    result={'requests': 1, 'findings': []}))
+                conn.execute(insert(owned_web_recheck_jobs).values(
+                    scan_job_id=job_id, state='queued', attempts=0,
+                    created_at=3))
+            with patch('chosenbbh.owned_web_recheck_jobs.recheck',
+                       side_effect=RuntimeError('controlled failure')):
+                self.assertTrue(OwnedWebRecheckJobs(engine).run_once())
+            with engine.connect() as conn:
+                row = conn.execute(select(owned_web_recheck_jobs.c.state,
+                    owned_web_recheck_jobs.c.result,
+                    owned_web_recheck_jobs.c.error_code).where(
+                    owned_web_recheck_jobs.c.scan_job_id == job_id)).one()
+            self.assertEqual(tuple(row),
+                             ('failed', None, 'recheck_failed'))
+            engine.dispose()
+
+    def test_failed_source_recheck_commits_terminal_state(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            research = root / 'research'
+            (research / 'project').mkdir(parents=True)
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            owner_id = accounts.bootstrap_owner(
+                'owner@example.test', 'controlled-owner-password')
+            owner = {'id': owner_id, 'email': 'owner@example.test',
+                     'role': 'owner'}
+            project = SourceProjects(engine).create(owner,
+                label='Owned source', relative_path='project',
+                authorization_reference='Owner-controlled test source')
+            job_id = '00000000-0000-0000-0000-000000000098'
+            with engine.begin() as conn:
+                conn.execute(insert(source_security_jobs).values(
+                    id=job_id, owner_id=owner_id, project_id=project['id'],
+                    state='succeeded', attempts=1, created_at=1,
+                    started_at=1, finished_at=2, result={'saved': True}))
+                conn.execute(insert(source_security_recheck_jobs).values(
+                    scan_job_id=job_id, state='queued', attempts=0,
+                    created_at=3))
+            with patch('chosenbbh.source_security_recheck_jobs.recheck',
+                       side_effect=RuntimeError('controlled failure')):
+                self.assertTrue(SourceSecurityRecheckJobs(
+                    engine, research).run_once())
+            with engine.connect() as conn:
+                row = conn.execute(select(
+                    source_security_recheck_jobs.c.state,
+                    source_security_recheck_jobs.c.result,
+                    source_security_recheck_jobs.c.error_code).where(
+                    source_security_recheck_jobs.c.scan_job_id == job_id)).one()
+            self.assertEqual(tuple(row),
+                             ('failed', None, 'source_recheck_failed'))
             engine.dispose()
 
     def test_owned_web_request_deadline_includes_response_headers(self):
