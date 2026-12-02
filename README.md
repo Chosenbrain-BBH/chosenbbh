@@ -43,7 +43,7 @@ published after each release together with the bootstrap SHA-256. Do not pipe a
 mutable branch directly into a shell.
 
 ```bash
-release_commit='10d3bfbfe877b5efef680dee68558813a4e986a9'
+release_commit='a42096163479df8337c3662c84dd25138b521fbd'
 bootstrap_sha256='1348a37f71659dcf655bbf8eb28b6947895a15346144c37915691463e57cb895'
 umask 077
 install_dir="$(mktemp -d /tmp/chosenbbh-install.XXXXXXXX)" || exit 1
