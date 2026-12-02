@@ -43,7 +43,7 @@ published after each release together with the bootstrap SHA-256. Do not pipe a
 mutable branch directly into a shell.
 
 ```bash
-release_commit='eff7ec09e417f02f121b09663a124f71de3c741f'
+release_commit='cf43bdc9f199dabd7ca5254d19ab32844b035b5e'
 bootstrap_sha256='1348a37f71659dcf655bbf8eb28b6947895a15346144c37915691463e57cb895'
 curl -fsSLo /tmp/chosenbbh-bootstrap.sh "https://raw.githubusercontent.com/Chosenbrain-BBH/chosenbbh/${release_commit}/bootstrap.sh" && \
   printf '%s  %s\n' "$bootstrap_sha256" /tmp/chosenbbh-bootstrap.sh | sha256sum -c - && \
@@ -158,7 +158,7 @@ owned-web job still exposed JSON and Markdown reports for five findings after
 its independent recheck; a fresh read-only source job and its independent proof
 both succeeded with one redacted finding; a monitoring schedule could be
 created, listed, and disabled; and a disposable reviewer invitation could be
-created, listed, and revoked. The release also passes all 86 automated backend
+created, listed, and revoked. The release also passes all 88 automated backend
 checks. This VPS exercise was isolated staging acceptance, not a switch of the
 existing production deployment.
 
