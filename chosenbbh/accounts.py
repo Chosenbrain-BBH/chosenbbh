@@ -302,10 +302,21 @@ class Accounts:
             raise AccessDenied("Invalid credentials")
         token = secrets.token_urlsafe(32)
         try:
+            mfa_attempt_key = "mfa-factor:" + user["id"]
             with self.engine.begin() as conn:
                 if conn.execute(update(users).where(users.c.id == user["id"], users.c.active.is_(True)).values(active=True)).rowcount != 1:
                     raise AccessDenied("Invalid credentials")
                 mfa_enabled = self.mfa.enabled(conn, user["id"])
+            # A correct primary password must not create an unbounded OTP oracle
+            # when the caller rotates real source addresses. This account-wide
+            # factor gate is reached only after password verification, so knowing
+            # an email address alone cannot lock an account out.
+            if mfa_enabled:
+                reserve_attempt(self.engine, mfa_attempt_key, now, 5)
+            with self.engine.begin() as conn:
+                if conn.execute(update(users).where(users.c.id == user["id"],
+                        users.c.active.is_(True)).values(active=True)).rowcount != 1:
+                    raise AccessDenied("Invalid credentials")
                 verified = self.mfa.consume(conn, user["id"], otp, now,
                                             recovery_code=recovery_code)
                 # This successful request should not count against the shared source
@@ -319,6 +330,9 @@ class Accounts:
                 if verified or (not self.require_mfa and not mfa_enabled):
                     conn.execute(delete(login_limits).where(
                         login_limits.c.key == digest(account_key)))
+                if verified:
+                    conn.execute(delete(login_limits).where(
+                        login_limits.c.key == digest(mfa_attempt_key)))
                 lifetime = 600 if self.require_mfa and not verified else 3600
                 conn.execute(insert(sessions).values(digest=digest(token), user_id=user["id"],
                     expires_at=now + lifetime, revoked=False))

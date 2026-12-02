@@ -71,6 +71,49 @@ docker compose version >/dev/null || { echo "Docker Compose is required" >&2; ex
 docker info >/dev/null || { echo "The Docker service is not running" >&2; exit 1; }
 
 umask 077
+current_uid="$(id -u)"
+
+require_normal_absolute_path() {
+  local path="$1"
+  if [[ "$path" == *//* || "$path" == *'/./'* || "$path" == */. \
+        || "$path" == *'/../'* || "$path" == */.. ]]; then
+    echo "Installation paths must not contain ambiguous components: $path" >&2
+    exit 1
+  fi
+}
+
+secure_path_ancestors() {
+  local absolute="$1" candidate="/" part details owner mode
+  local -a components
+  IFS='/' read -r -a components <<< "${absolute#/}"
+  for part in "${components[@]}"; do
+    [[ -n "$part" ]] || continue
+    candidate="${candidate%/}/$part"
+    [[ -e "$candidate" || -L "$candidate" ]] || continue
+    [[ -d "$candidate" && ! -L "$candidate" ]] || {
+      echo "Installation path has an unsafe ancestor: $candidate" >&2
+      exit 1
+    }
+    if details="$(stat -c '%u %a' "$candidate" 2>/dev/null)"; then
+      read -r owner mode <<<"$details"
+    elif details="$(stat -f '%u %Lp' "$candidate" 2>/dev/null)"; then
+      read -r owner mode <<<"$details"
+    else
+      echo "Cannot verify installation path ancestor: $candidate" >&2
+      exit 1
+    fi
+    if [[ "$owner" != "$current_uid" && "$owner" != "0" ]] \
+        || (( (8#$mode & 0022) != 0 )); then
+      echo "Installation path ancestors must be trusted and not group/world writable: $candidate" >&2
+      exit 1
+    fi
+  done
+}
+
+require_normal_absolute_path "$source_root"
+require_normal_absolute_path "$runtime_home"
+secure_path_ancestors "$source_root"
+secure_path_ancestors "$runtime_home"
 mkdir -p "$source_root/releases"
 
 secure_directory() {
@@ -125,6 +168,11 @@ rm -rf -- "$temporary"
 
 if [[ ! -x "$release/install.sh" ]]; then
   echo "The selected source does not contain an executable ChosenBBH installer" >&2
+  exit 1
+fi
+if ! git -C "$release" diff --quiet --ignore-submodules -- \
+    || ! git -C "$release" diff --cached --quiet --ignore-submodules --; then
+  echo "The selected release source changed after verification" >&2
   exit 1
 fi
 

@@ -20,7 +20,8 @@ from chosenbbh.api import create_api
 from chosenbbh.authorized_targets import AuthorizedTargets
 from chosenbbh.control import ControlStore
 from chosenbbh.database import (initialize_database, make_engine, users, invitations,
-    system_controls, emergency_stop_locks, login_limits, owned_web_probe_jobs,
+    system_controls, emergency_stop_locks, login_limits, account_mfa,
+    owned_web_probe_jobs,
     owned_web_recheck_jobs, source_security_jobs,
     source_security_recheck_jobs, target_authorization_expiries)
 from chosenbbh.http_limits import RequestBodyLimitMiddleware
@@ -195,6 +196,52 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                 self.assertIsNone(conn.execute(select(login_limits.c.attempts).where(
                     login_limits.c.key == account_digest)).scalar_one_or_none())
             self.assertEqual(delay.call_count, 15)
+            engine.dispose()
+
+    def test_rotating_real_sources_cannot_bypass_account_mfa_limit(self):
+        from cryptography.fernet import Fernet
+
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            accounts = Accounts(engine,
+                mfa_key=Fernet.generate_key().decode(), require_mfa=True)
+            owner_id = accounts.bootstrap_owner(
+                "target@example.test", "controlled-owner-password")
+            with engine.begin() as conn:
+                conn.execute(insert(account_mfa).values(
+                    user_id=owner_id, secret_ciphertext="unused-by-mocked-consumer",
+                    enabled=True, enrollment_expires_at=0, last_step=-1))
+            with patch("chosenbbh.accounts.password_matches",
+                       return_value=True), patch.object(
+                       accounts.mfa, "consume",
+                       side_effect=AccessDenied("Invalid credentials")) as consume, patch(
+                       "chosenbbh.accounts.time.sleep"):
+                for index in range(8):
+                    with self.assertRaises(AccessDenied):
+                        accounts.login("target@example.test",
+                            "controlled-owner-password", otp=f"{index:06d}",
+                            source=f"198.51.100.{index + 1}")
+            self.assertEqual(consume.call_count, 5)
+            factor_key = digest("mfa-factor:" + owner_id)
+            with engine.connect() as conn:
+                self.assertEqual(conn.execute(select(
+                    login_limits.c.attempts).where(
+                        login_limits.c.key == factor_key)).scalar_one(), 5)
+            with engine.begin() as conn:
+                conn.execute(update(login_limits).where(
+                    login_limits.c.key == factor_key).values(
+                        window_start=int(time.time()) - 901))
+            with patch("chosenbbh.accounts.password_matches",
+                       return_value=True), patch.object(
+                       accounts.mfa, "consume", return_value=True):
+                token = accounts.login("target@example.test",
+                    "controlled-owner-password", otp="123456",
+                    source="203.0.113.77")
+            self.assertEqual(accounts.authenticate(token)["id"], owner_id)
+            with engine.connect() as conn:
+                self.assertIsNone(conn.execute(select(
+                    login_limits.c.key).where(
+                        login_limits.c.key == factor_key)).scalar_one_or_none())
             engine.dispose()
 
     def test_rotating_sources_and_accounts_have_bounded_password_work_and_state(self):
@@ -970,9 +1017,11 @@ class DaybreakSecurityFixTests(unittest.TestCase):
             stat_tool = fake_bin / 'stat'
             stat_tool.write_text(
                 '#!/usr/bin/env python3\n'
-                'import os, sys\n'
+                'import os, stat, sys\n'
                 'value = os.stat(sys.argv[-1], follow_symlinks=False)\n'
-                'print(value.st_uid if sys.argv[2] == "%u" else value.st_nlink)\n')
+                'if sys.argv[2] == "%u": print(value.st_uid)\n'
+                'elif sys.argv[2] == "%a": print(oct(stat.S_IMODE(value.st_mode))[2:])\n'
+                'else: print(value.st_nlink)\n')
             stat_tool.chmod(0o700)
             outside = temporary / 'outside'
             outside.mkdir()
@@ -991,7 +1040,8 @@ class DaybreakSecurityFixTests(unittest.TestCase):
             ], input='controlled-owner-password\ncontrolled-owner-password\n',
                 text=True, capture_output=True, env=environment, timeout=10)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn('Refusing a pre-populated --home', result.stderr)
+            self.assertRegex(result.stderr,
+                'Refusing a pre-populated --home|Installation path ancestors must be trusted')
             self.assertEqual(list(outside.iterdir()), [])
 
     def test_semgrep_capture_rejects_parent_directory_swap(self):
@@ -1086,6 +1136,15 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                       bootstrap)
         self.assertNotIn("CHOSENBBH_REPOSITORY_REF:-main", bootstrap)
         self.assertIn('secure_directory "$source_root/releases"', bootstrap)
+        self.assertIn('secure_path_ancestors "$source_root"', bootstrap)
+        self.assertIn('secure_path_ancestors "$runtime_home"', bootstrap)
+        self.assertIn('require_normal_absolute_path "$source_root"', bootstrap)
+        self.assertIn('require_normal_absolute_path "$runtime_home"', bootstrap)
+        self.assertIn('"$owner" != "$current_uid" && "$owner" != "0"', bootstrap)
+        self.assertIn('(8#$mode & 0022)', bootstrap)
+        self.assertIn("git -C \"$release\" diff --quiet", bootstrap)
+        self.assertLess(bootstrap.index('secure_path_ancestors "$source_root"'),
+                        bootstrap.index('mkdir -p "$source_root/releases"'))
         dockerfile = (root / "deployment/Dockerfile").read_text()
         self.assertIn("https://deb.debian.org", dockerfile)
         self.assertNotIn("RUN apt-get update", dockerfile)
@@ -1093,6 +1152,11 @@ class DaybreakSecurityFixTests(unittest.TestCase):
         self.assertLess(dockerfile.index("RUN chmod -R a=rX /app/chosenbbh"),
                         dockerfile.index("USER 10001:10001"))
         installer = (root / "install.sh").read_text()
+        self.assertIn('secure_path_ancestors "$root"', installer)
+        self.assertIn('secure_path_ancestors "$home"', installer)
+        self.assertIn('require_normal_absolute_path "$home"', installer)
+        self.assertIn('"$owner" != "$current_uid" && "$owner" != "0"', installer)
+        self.assertIn('(8#$mode & 0022)', installer)
         self.assertIn('require_safe_file_or_missing "$postgres_password_file" 10001', installer)
         self.assertIn('prepare_container_secret "$postgres_password_file"', installer)
         self.assertIn('prepare_container_secret "$owner_password_file"', installer)

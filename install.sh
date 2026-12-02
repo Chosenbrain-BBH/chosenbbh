@@ -5,7 +5,7 @@ PYTHON_IMAGE='python:3.12.12-slim-bookworm@sha256:593bd06efe90efa80dc4eee3948be7
 POSTGRES_IMAGE='postgres:16.11-alpine@sha256:4327b9fd295502f326f44153a1045a7170ddbfffed1c3829798328556cfd09e2'
 CADDY_IMAGE='caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d'
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 home="${CHOSENBBH_HOME:-$HOME/.chosenbbh}"
 domain="${CHOSENBBH_DOMAIN:-}"
 email="${CHOSENBBH_OWNER_EMAIL:-}"
@@ -67,6 +67,15 @@ docker info >/dev/null || { echo "The Docker service is not running" >&2; exit 1
 current_uid="$(id -u)"
 home_existed=false
 
+require_normal_absolute_path() {
+  local path="$1"
+  if [[ "$path" == *//* || "$path" == *'/./'* || "$path" == */. \
+        || "$path" == *'/../'* || "$path" == */.. ]]; then
+    echo "Installation paths must not contain ambiguous components: $path" >&2
+    exit 1
+  fi
+}
+
 path_has_no_symlink_components() {
   local absolute="$1" candidate="/" part
   local -a components
@@ -75,6 +84,28 @@ path_has_no_symlink_components() {
     [[ -n "$part" ]] || continue
     candidate="${candidate%/}/$part"
     [[ ! -L "$candidate" ]] || return 1
+  done
+}
+
+secure_path_ancestors() {
+  local absolute="$1" candidate="/" part owner mode
+  local -a components
+  IFS='/' read -r -a components <<< "${absolute#/}"
+  for part in "${components[@]}"; do
+    [[ -n "$part" ]] || continue
+    candidate="${candidate%/}/$part"
+    [[ -e "$candidate" || -L "$candidate" ]] || continue
+    [[ -d "$candidate" && ! -L "$candidate" ]] || {
+      echo "Installation path has an unsafe ancestor: $candidate" >&2
+      exit 1
+    }
+    owner="$(stat -c '%u' -- "$candidate")"
+    mode="$(stat -c '%a' -- "$candidate")"
+    if [[ "$owner" != "$current_uid" && "$owner" != "0" ]] \
+        || (( (8#$mode & 0022) != 0 )); then
+      echo "Installation path ancestors must be trusted and not group/world writable: $candidate" >&2
+      exit 1
+    fi
   done
 }
 
@@ -129,6 +160,10 @@ atomic_private_write() {
   mv -f -- "$temporary" "$target"
 }
 
+require_normal_absolute_path "$root"
+require_normal_absolute_path "$home"
+secure_path_ancestors "$root"
+secure_path_ancestors "$home"
 if [[ -e "$home" || -L "$home" ]]; then
   home_existed=true
 else
