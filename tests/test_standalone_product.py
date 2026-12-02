@@ -78,6 +78,7 @@ class StandaloneProductTests(unittest.TestCase):
         self.assertIn("CHOSENBBH_MFA_ENCRYPTION_KEY=$mfa_key", installer)
         self.assertIn("CHOSENBBH_SOURCE_MANIFEST_KEY=$source_manifest_key",
                       installer)
+        self.assertIn('chmod 755 "$research"', installer)
         self.assertIn("CHOSENBBH_VERIFIED_RELEASE_COMMIT", installer)
 
     def test_bootstrap_is_a_syntax_checked_one_command_entrypoint(self):

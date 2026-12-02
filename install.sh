@@ -167,6 +167,9 @@ fi
 require_safe_file_or_missing "$complete"
 secure_directory "$private"
 secure_directory "$research"
+# The parent runtime directory remains 0700. The direct read-only container
+# mount still needs to traverse and list this managed import directory.
+chmod 755 "$research"
 for private_file in "$compose_env" "$app_env"; do
   require_safe_file_or_missing "$private_file"
 done

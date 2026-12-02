@@ -967,6 +967,9 @@ class DaybreakSecurityFixTests(unittest.TestCase):
         self.assertIn('--network none', installer)
         self.assertIn('--read-only', installer)
         self.assertIn('[[ "$details" == "10001 10001 400" ]]', installer)
+        self.assertIn('chmod 755 "$research"', installer)
+        self.assertLess(installer.index('secure_directory "$home"'),
+                        installer.index('chmod 755 "$research"'))
         self.assertTrue((root / "chosenbbh/worker.py").is_file())
         compose = (root / "deployment/compose.standalone.yml").read_text()
         self.assertIn('command: ["python", "-m", "chosenbbh.worker"]', compose)

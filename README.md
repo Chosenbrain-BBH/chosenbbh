@@ -94,16 +94,25 @@ program-scope path; they cannot be smuggled through the private-target route.
 
 ### Check source code
 
-1. Copy or mount an authorized project below `~/.chosenbbh/research` on the
-   server, or below the custom `--home` directory you selected.
+1. Create a folder for an authorized project below `~/.chosenbbh/research` on
+   the server, or below the custom `--home` directory you selected. Keep the
+   parent ChosenBBH state directory private, and make only the imported copy
+   readable by the isolated worker:
+
+   ```bash
+   install -d -m 755 ~/.chosenbbh/research/my-project
+   cp -R /path/to/authorized-project/. ~/.chosenbbh/research/my-project/
+   chmod -R u=rwX,go=rX ~/.chosenbbh/research/my-project
+   ```
 2. In **Source projects**, register only its relative folder name.
 3. Start the source check.
 4. Review coverage, redacted signals, the separate rerun, and the report.
 
-Source workers receive the research directory read-only and have no Internet
-network. Generated folders, links, binaries, oversized files, and unsupported
-formats are reported as coverage limits. Secret values are not returned in the
-saved result.
+The ChosenBBH state directory remains accessible only to its server account;
+the imported copy is readable through the workers' direct read-only mount.
+Source workers have no Internet network. Generated folders, links, binaries,
+oversized files, and unsupported formats are reported as coverage limits.
+Secret values are not returned in the saved result.
 
 ### Add teammates
 
