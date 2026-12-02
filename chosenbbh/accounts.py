@@ -206,11 +206,15 @@ class Accounts:
             source = "unknown"
         source_key = "source:" + source
         identity_key = "source-identity:" + source + ":" + email
+        account_key = "account:" + email
         reserve_attempt(self.engine, source_key, now, 20)
         # Bind the narrow account bucket to the request source. A remote caller
         # cannot lock the owner out from every other network merely by knowing
         # the normalized email address.
         reserve_attempt(self.engine, identity_key, now, 5)
+        # This finite account-wide window prevents distributed source rotation
+        # from bypassing password and MFA attempt limits.
+        reserve_attempt(self.engine, account_key, now, 10)
         with self.engine.connect() as conn:
             user = conn.execute(select(users).where(users.c.email == email)).mappings().first()
         valid = password_matches(password, user["password_hash"] if user else self.dummy_hash)
@@ -220,6 +224,7 @@ class Accounts:
         with self.engine.begin() as conn:
             if conn.execute(update(users).where(users.c.id == user["id"], users.c.active.is_(True)).values(active=True)).rowcount != 1:
                 raise AccessDenied("Invalid credentials")
+            mfa_enabled = self.mfa.enabled(conn, user["id"])
             verified = self.mfa.consume(conn, user["id"], otp, now, recovery_code=recovery_code)
             # This successful request should not count against the shared source
             # ceiling, but it must not erase failures against other accounts.
@@ -229,6 +234,9 @@ class Accounts:
                     attempts=login_limits.c.attempts - 1))
             conn.execute(delete(login_limits).where(
                 login_limits.c.key == digest(identity_key)))
+            if verified or (not self.require_mfa and not mfa_enabled):
+                conn.execute(delete(login_limits).where(
+                    login_limits.c.key == digest(account_key)))
             lifetime = 600 if self.require_mfa and not verified else 3600
             conn.execute(insert(sessions).values(digest=digest(token), user_id=user["id"],
                 expires_at=now + lifetime, revoked=False))

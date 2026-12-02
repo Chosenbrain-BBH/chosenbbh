@@ -217,10 +217,20 @@ class ReportDelivery:
                         raise AccessDenied('Daily submission quota exhausted')
                     conn.execute(conflict_insert(conn,rates).values(platform='hackerone',next_request_at_ms=0)
                         .on_conflict_do_nothing(index_elements=[rates.c.platform]))
-                    next_at=conn.execute(select(rates.c.next_request_at_ms).where(rates.c.platform=='hackerone')).scalar_one()
-                    if next_at<=now:
-                        conn.execute(update(rates).where(rates.c.platform=='hackerone').values(next_request_at_ms=now+1250))
-                        conn.execute(update(attempts).where(attempts.c.id==task['id']).values(network_reserved_at_ms=now))
+                    # _lease locks the owner row, serializing this owner's daily
+                    # count. The conditional rate update atomically arbitrates
+                    # the platform-wide slot across all owners and workers.
+                    rate_slot=conn.execute(update(rates).where(
+                        rates.c.platform=='hackerone',
+                        rates.c.next_request_at_ms<=now).values(
+                        next_request_at_ms=now+1250)).rowcount
+                    if rate_slot==1:
+                        reserved=conn.execute(update(attempts).where(
+                            attempts.c.id==task['id'],
+                            attempts.c.network_reserved_at_ms.is_(None)).values(
+                            network_reserved_at_ms=now)).rowcount
+                        if reserved!=1:
+                            raise AccessDenied('Delivery network reservation unavailable')
                         audit(conn,actor['id'],'report_delivery_network_reserved',task['id']);return
                 check();time.sleep(.05)
         try:

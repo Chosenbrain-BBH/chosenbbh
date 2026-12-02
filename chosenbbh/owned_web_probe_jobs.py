@@ -12,6 +12,7 @@ from sqlalchemy import insert, select, update
 from .accounts import AccessDenied
 from .authorized_targets import _private_origin
 from .database import (authorized_targets as targets,
+    target_authorization_expiries as expiries,
     owned_web_probe_jobs as jobs, owned_web_recheck_jobs as rechecks,
     system_controls, users)
 from .owned_web_probe import scan
@@ -40,12 +41,14 @@ class OwnedWebProbeJobs:
         now = int(time.time())
         with self.engine.begin() as conn:
             self._owner(conn, actor)
-            target = conn.execute(select(targets).where(
+            target = conn.execute(select(targets).join(
+                expiries, expiries.c.target_id == targets.c.id).where(
                 targets.c.id == target_id,
                 targets.c.owner_id == actor["id"],
                 targets.c.active.is_(True),
                 targets.c.execution_supported.is_(True),
-                targets.c.authorization_state == "owner_attested"
+                targets.c.authorization_state == "owner_attested",
+                expiries.c.expires_at > now
             )).mappings().first()
             if target is None:
                 raise AccessDenied("Executable authorized target unavailable")
@@ -127,12 +130,14 @@ class OwnedWebProbeJobs:
                 return False
             identifier = row["id"]
             origin = row["origin"]
-            authorized = conn.execute(select(targets.c.id).where(
+            authorized = conn.execute(select(targets.c.id).join(
+                expiries, expiries.c.target_id == targets.c.id).where(
                 targets.c.owner_id == row["owner_id"],
                 targets.c.origin == origin,
                 targets.c.active.is_(True),
                 targets.c.execution_supported.is_(True),
-                targets.c.authorization_state == "owner_attested"
+                targets.c.authorization_state == "owner_attested",
+                expiries.c.expires_at > now
             )).first() is not None
             try:
                 authorized = authorized and _private_origin(origin) == origin
@@ -157,12 +162,14 @@ class OwnedWebProbeJobs:
         try:
             def still_authorized():
                 with self.engine.connect() as check:
-                    target_is_active = check.execute(select(targets.c.id).where(
+                    target_is_active = check.execute(select(targets.c.id).join(
+                        expiries, expiries.c.target_id == targets.c.id).where(
                         targets.c.owner_id == row['owner_id'],
                         targets.c.origin == origin,
                         targets.c.active.is_(True),
                         targets.c.execution_supported.is_(True),
-                        targets.c.authorization_state == 'owner_attested')).first() is not None
+                        targets.c.authorization_state == 'owner_attested',
+                        expiries.c.expires_at > int(time.time()))).first() is not None
                     stop_is_clear = check.execute(select(system_controls.c.id).where(
                         system_controls.c.id == 'global',
                         system_controls.c.emergency_stopped.is_(False))).first() is not None
@@ -183,11 +190,14 @@ class OwnedWebProbeJobs:
         except Exception:
             result, state, error = None, "failed", "probe_failed"
         with self.engine.begin() as conn:
-            active = conn.execute(select(targets.c.id).where(
+            finished_at = int(time.time())
+            active = conn.execute(select(targets.c.id).join(
+                expiries, expiries.c.target_id == targets.c.id).where(
                 targets.c.owner_id == row['owner_id'],
                 targets.c.origin == origin, targets.c.active.is_(True),
                 targets.c.execution_supported.is_(True),
-                targets.c.authorization_state == 'owner_attested')).first()
+                targets.c.authorization_state == 'owner_attested',
+                expiries.c.expires_at > finished_at)).first()
             if active is None:
                 result, state, error = None, 'cancelled', 'authorization_revoked'
             stopped = conn.execute(select(system_controls.c.emergency_stopped).where(
@@ -196,13 +206,13 @@ class OwnedWebProbeJobs:
                 result, state, error = None, 'cancelled', 'emergency_stop'
             changed = conn.execute(update(jobs).where(jobs.c.id == identifier,
                 jobs.c.state == "running", jobs.c.lease_token == token,
-                jobs.c.lease_until > int(time.time())).values(
+                jobs.c.lease_until > finished_at).values(
                 state=state, result=result, error_code=error,
-                finished_at=int(time.time()), lease_token=None, lease_until=None)).rowcount
+                finished_at=finished_at, lease_token=None, lease_until=None)).rowcount
             if changed == 1 and state == "succeeded" and not conn.execute(
                     select(rechecks.c.scan_job_id).where(rechecks.c.scan_job_id == identifier)).first():
                 conn.execute(insert(rechecks).values(scan_job_id=identifier,
-                    state="queued", attempts=0, created_at=int(time.time())))
+                    state="queued", attempts=0, created_at=finished_at))
             if changed == 1:
                 count = (len(result.get("findings", []))
                          if isinstance(result, dict)

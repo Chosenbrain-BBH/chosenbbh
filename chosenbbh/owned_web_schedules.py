@@ -9,6 +9,7 @@ from sqlalchemy import insert, select, update
 
 from .accounts import AccessDenied, audit
 from .database import (authorized_targets as targets,
+    target_authorization_expiries as expiries,
     owned_web_probe_jobs as jobs, owned_web_probe_schedules as schedules,
     system_controls, users)
 from .team_notifications import record as notify_team
@@ -39,12 +40,14 @@ class OwnedWebSchedules:
         now = int(time.time())
         with self.engine.begin() as conn:
             self._owner(conn, actor)
-            target = conn.execute(select(targets).where(
+            target = conn.execute(select(targets).join(
+                expiries, expiries.c.target_id == targets.c.id).where(
                 targets.c.id == target_id,
                 targets.c.owner_id == actor["id"],
                 targets.c.active.is_(True),
                 targets.c.execution_supported.is_(True),
-                targets.c.authorization_state == "owner_attested"
+                targets.c.authorization_state == "owner_attested",
+                expiries.c.expires_at > now
             )).mappings().first()
             if target is None:
                 raise AccessDenied("Executable authorized target unavailable")
@@ -79,8 +82,10 @@ class OwnedWebSchedules:
         with self.engine.connect() as conn:
             owner_id = team_owner_id(conn, actor)
             row = conn.execute(select(schedules, targets.c.label, targets.c.origin,
+                expiries.c.expires_at.label("target_expires_at"),
                 targets.c.active.label("target_active")).join(
-                    targets, targets.c.id == schedules.c.target_id).where(
+                    targets, targets.c.id == schedules.c.target_id).join(
+                    expiries, expiries.c.target_id == targets.c.id).where(
                     schedules.c.id == identifier,
                     schedules.c.owner_id == owner_id)).mappings().first()
         if row is None:
@@ -91,8 +96,10 @@ class OwnedWebSchedules:
         with self.engine.connect() as conn:
             owner_id = team_owner_id(conn, actor)
             rows = conn.execute(select(schedules, targets.c.label, targets.c.origin,
+                expiries.c.expires_at.label("target_expires_at"),
                 targets.c.active.label("target_active")).join(
-                    targets, targets.c.id == schedules.c.target_id).where(
+                    targets, targets.c.id == schedules.c.target_id).join(
+                    expiries, expiries.c.target_id == targets.c.id).where(
                     schedules.c.owner_id == owner_id)
                 .order_by(schedules.c.created_at.desc(), schedules.c.id.desc())
                 .limit(100)).mappings().all()
@@ -124,12 +131,14 @@ class OwnedWebSchedules:
             if stopped is not False:
                 return 0
             due = conn.execute(select(schedules, targets.c.origin,
+                expiries.c.expires_at.label("target_expires_at"),
                 targets.c.active.label("target_active"),
                 targets.c.execution_supported,
                 targets.c.authorization_state,
                 users.c.active.label("owner_active"),
                 users.c.role.label("owner_role")).join(
                     targets, targets.c.id == schedules.c.target_id).join(
+                    expiries, expiries.c.target_id == targets.c.id).join(
                     users, users.c.id == schedules.c.owner_id).where(
                     schedules.c.enabled.is_(True),
                     schedules.c.next_run_at <= current)
@@ -139,6 +148,7 @@ class OwnedWebSchedules:
                 valid = (schedule["target_active"]
                     and schedule["execution_supported"]
                     and schedule["authorization_state"] == "owner_attested"
+                    and schedule["target_expires_at"] > current
                     and schedule["owner_active"]
                     and schedule["owner_role"] == "owner")
                 if not valid:
@@ -188,4 +198,4 @@ class OwnedWebSchedules:
         return {key: row[key] for key in (
             "id", "target_id", "label", "origin", "interval_seconds",
             "enabled", "next_run_at", "last_queued_at", "created_at",
-            "target_active")}
+            "target_active", "target_expires_at")}

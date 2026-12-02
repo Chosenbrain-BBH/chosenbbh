@@ -8,6 +8,7 @@ from sqlalchemy import select, update
 
 from .authorized_targets import _private_origin
 from .database import (authorized_targets as targets,
+    target_authorization_expiries as expiries,
     owned_web_probe_jobs as scans, owned_web_recheck_jobs as jobs,
     system_controls)
 from .owned_web_recheck import recheck
@@ -48,12 +49,14 @@ class OwnedWebRecheckJobs:
                 return False
             identifier = row["scan_job_id"]
             origin = row["origin"]
-            authorized = conn.execute(select(targets.c.id).where(
+            authorized = conn.execute(select(targets.c.id).join(
+                expiries, expiries.c.target_id == targets.c.id).where(
                 targets.c.owner_id == row["owner_id"],
                 targets.c.origin == origin,
                 targets.c.active.is_(True),
                 targets.c.execution_supported.is_(True),
-                targets.c.authorization_state == "owner_attested"
+                targets.c.authorization_state == "owner_attested",
+                expiries.c.expires_at > now
             )).first() is not None
             try:
                 authorized = authorized and _private_origin(origin) == origin
@@ -79,12 +82,14 @@ class OwnedWebRecheckJobs:
         try:
             def still_authorized():
                 with self.engine.connect() as check:
-                    target_is_active = check.execute(select(targets.c.id).where(
+                    target_is_active = check.execute(select(targets.c.id).join(
+                        expiries, expiries.c.target_id == targets.c.id).where(
                         targets.c.owner_id == row['owner_id'],
                         targets.c.origin == origin,
                         targets.c.active.is_(True),
                         targets.c.execution_supported.is_(True),
-                        targets.c.authorization_state == 'owner_attested')).first() is not None
+                        targets.c.authorization_state == 'owner_attested',
+                        expiries.c.expires_at > int(time.time()))).first() is not None
                     stop_is_clear = check.execute(select(system_controls.c.id).where(
                         system_controls.c.id == 'global',
                         system_controls.c.emergency_stopped.is_(False))).first() is not None
@@ -101,11 +106,14 @@ class OwnedWebRecheckJobs:
         except Exception:
             result, state, error = None, "failed", "recheck_failed"
         with self.engine.begin() as conn:
-            active = conn.execute(select(targets.c.id).where(
+            finished_at = int(time.time())
+            active = conn.execute(select(targets.c.id).join(
+                expiries, expiries.c.target_id == targets.c.id).where(
                 targets.c.owner_id == row['owner_id'],
                 targets.c.origin == origin, targets.c.active.is_(True),
                 targets.c.execution_supported.is_(True),
-                targets.c.authorization_state == 'owner_attested')).first()
+                targets.c.authorization_state == 'owner_attested',
+                expiries.c.expires_at > finished_at)).first()
             if active is None:
                 result, state, error = None, 'cancelled', 'authorization_revoked'
             stopped = conn.execute(select(system_controls.c.emergency_stopped).where(
@@ -114,9 +122,9 @@ class OwnedWebRecheckJobs:
                 result, state, error = None, 'cancelled', 'emergency_stop'
             changed = conn.execute(update(jobs).where(jobs.c.scan_job_id == identifier,
                 jobs.c.state == "running", jobs.c.lease_token == token,
-                jobs.c.lease_until > int(time.time())).values(
+                jobs.c.lease_until > finished_at).values(
                 state=state, result=result, error_code=error,
-                finished_at=int(time.time()), lease_token=None, lease_until=None)).rowcount
+                finished_at=finished_at, lease_token=None, lease_until=None)).rowcount
             if changed == 1:
                 observations = (result.get("observations", [])
                     if isinstance(result, dict) else [])

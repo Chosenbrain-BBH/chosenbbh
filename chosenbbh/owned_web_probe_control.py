@@ -3,12 +3,14 @@
 import argparse
 import json
 import os
+import time
 import uuid
 
 from sqlalchemy import select
 
 from .dashboard import Dashboard
-from .database import (authorized_targets, make_engine, owned_web_probe_jobs,
+from .database import (authorized_targets, target_authorization_expiries,
+    make_engine, owned_web_probe_jobs,
     owned_web_recheck_jobs, users)
 from .owned_web_probe_jobs import OwnedWebProbeJobs
 
@@ -36,12 +38,15 @@ def _target(engine, actor, parser):
     except (TypeError, ValueError, AttributeError):
         parser.error("CHOSENBBH_AUTHORIZED_TARGET_ID must name an active target")
     with engine.connect() as conn:
-        row = conn.execute(select(authorized_targets).where(
+        row = conn.execute(select(authorized_targets).join(
+            target_authorization_expiries,
+            target_authorization_expiries.c.target_id == authorized_targets.c.id).where(
             authorized_targets.c.id == identifier,
             authorized_targets.c.owner_id == actor["id"],
             authorized_targets.c.active.is_(True),
             authorized_targets.c.execution_supported.is_(True),
             authorized_targets.c.authorization_state == "owner_attested",
+            target_authorization_expiries.c.expires_at > int(time.time()),
         )).mappings().first()
     if row is None:
         parser.error("configured authorized target is unavailable")

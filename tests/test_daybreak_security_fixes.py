@@ -22,7 +22,7 @@ from chosenbbh.control import ControlStore
 from chosenbbh.database import (initialize_database, make_engine, users,
     system_controls, emergency_stop_locks, login_limits, owned_web_probe_jobs,
     owned_web_recheck_jobs, source_security_jobs,
-    source_security_recheck_jobs)
+    source_security_recheck_jobs, target_authorization_expiries)
 from chosenbbh.http_limits import RequestBodyLimitMiddleware
 from chosenbbh.jobs import ResearchQueue
 from chosenbbh.research import RepositoryGrant
@@ -137,6 +137,18 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                         accounts.login(f"missing{index}@example.test", "wrong-password-value",
                                        source="198.51.100.7")
             self.assertEqual(matches.call_count, 20)
+            engine.dispose()
+
+    def test_rotating_sources_cannot_bypass_account_login_limit(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            with patch("chosenbbh.accounts.password_matches", return_value=False) as matches:
+                for index in range(15):
+                    with self.assertRaises(AccessDenied):
+                        accounts.login("target@example.test", "wrong-password-value",
+                            source=f"198.51.100.{index + 1}")
+            self.assertEqual(matches.call_count, 10)
             engine.dispose()
 
     def test_successful_login_preserves_other_failures_from_same_source(self):
@@ -419,6 +431,46 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                     owned_web_probe_jobs.c.error_code).where(
                     owned_web_probe_jobs.c.id == job_id)).one()
             self.assertEqual(tuple(row), ('cancelled', 'emergency_stop'))
+            engine.dispose()
+
+    def test_web_probe_discards_result_when_authorization_expires_mid_run(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            owner_id = '00000000-0000-0000-0000-000000000012'
+            owner = {'id': owner_id, 'role': 'owner'}
+            with engine.begin() as conn:
+                conn.execute(insert(users).values(id=owner_id,
+                    email='owner2@example.test', password_hash='disabled',
+                    role='owner', active=True))
+            target_store = AuthorizedTargets(engine)
+            target = target_store.create_private(owner, label='expiring fixture',
+                origin='http://127.0.0.1:9',
+                authorization_reference='owned fixture')
+            worker = OwnedWebProbeJobs(engine)
+            job_id = worker.enqueue(owner, target['id'])
+
+            def expire_during_scan(*args, authorization_check=None, **kwargs):
+                self.assertTrue(authorization_check())
+                now = int(time.time())
+                with engine.begin() as conn:
+                    conn.execute(update(target_authorization_expiries).where(
+                        target_authorization_expiries.c.target_id == target['id']
+                    ).values(expires_at=now, renewed_at=now - 1))
+                self.assertFalse(authorization_check())
+                return {'origin': target['origin'], 'findings': []}
+
+            with patch('chosenbbh.owned_web_probe_jobs.scan',
+                       side_effect=expire_during_scan), patch(
+                       'chosenbbh.owned_web_probe_jobs.nuclei_enabled',
+                       return_value=False):
+                self.assertTrue(worker.run_once())
+            with engine.connect() as conn:
+                row = conn.execute(select(owned_web_probe_jobs.c.state,
+                    owned_web_probe_jobs.c.result,
+                    owned_web_probe_jobs.c.error_code).where(
+                    owned_web_probe_jobs.c.id == job_id)).one()
+            self.assertEqual(tuple(row), ('cancelled', None,
+                'authorization_revoked'))
             engine.dispose()
 
     def test_source_revocation_stops_running_scan_without_saving_result(self):

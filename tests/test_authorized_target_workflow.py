@@ -5,14 +5,15 @@ from threading import Thread
 import unittest
 
 from fastapi.testclient import TestClient
-from sqlalchemy import insert
+from sqlalchemy import delete, insert, select, text, update
 
 from chosenbbh.accounts import Accounts
 from chosenbbh.authorized_targets import AuthorizedTargets
 from chosenbbh.accounts import AccessDenied
 from chosenbbh.api import create_api
 from chosenbbh.database import (authorized_targets, initialize_database,
-    make_engine, owned_web_probe_jobs, users)
+    make_engine, owned_web_probe_jobs, schema_revisions,
+    target_authorization_expiries, users)
 from chosenbbh.owned_web_probe_jobs import OwnedWebProbeJobs
 from chosenbbh.owned_web_recheck_jobs import OwnedWebRecheckJobs
 
@@ -122,6 +123,10 @@ class AuthorizedTargetWorkflowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             from chosenbbh.authorized_targets import _private_origin
             _private_origin("http://127.0.0.1/admin")
+        for origin in ("http://127.0.0.1:0", "https://10.0.0.1:0"):
+            with self.subTest(origin=origin), self.assertRaises(ValueError):
+                from chosenbbh.authorized_targets import _private_origin
+                _private_origin(origin)
         for origin in (
             "http://169.254.169.254",
             "http://169.254.1.1",
@@ -177,6 +182,64 @@ class AuthorizedTargetWorkflowTests(unittest.TestCase):
                 self.assertEqual(saved["error_code"], "authorization_missing")
             finally:
                 engine.dispose()
+
+    def test_expired_target_requires_explicit_owner_renewal(self):
+        with TemporaryDirectory() as directory:
+            engine = make_engine("sqlite:///" + str(Path(directory) / "expiry.db"))
+            initialize_database(engine)
+            owner_id = "00000000-0000-0000-0000-000000000081"
+            actor = {"id": owner_id, "role": "owner"}
+            with engine.begin() as conn:
+                conn.execute(insert(users).values(id=owner_id,
+                    email="owner@example.test", password_hash="test-only",
+                    role="owner", active=True))
+            registry = AuthorizedTargets(engine)
+            target = registry.create_private(actor, label="Expiring fixture",
+                origin="http://127.0.0.1:9098",
+                authorization_reference="Owner-controlled fixture")
+            self.assertGreater(target["expires_at"], target["created_at"])
+            with engine.begin() as conn:
+                conn.execute(update(target_authorization_expiries).where(
+                    target_authorization_expiries.c.target_id == target["id"]
+                ).values(expires_at=target["created_at"],
+                         renewed_at=target["created_at"] - 1))
+            with self.assertRaises(AccessDenied):
+                OwnedWebProbeJobs(engine).enqueue(actor, target["id"])
+            renewed = registry.renew(actor, target["id"])
+            self.assertGreater(renewed["expires_at"], renewed["renewed_at"])
+            self.assertGreater(renewed["expires_at"], target["created_at"])
+            self.assertIsInstance(OwnedWebProbeJobs(engine).enqueue(
+                actor, target["id"]), str)
+            engine.dispose()
+
+    def test_migration_backfills_legacy_target_expiry_without_extending_it(self):
+        with TemporaryDirectory() as directory:
+            engine = make_engine("sqlite:///" + str(Path(directory) / "legacy-expiry.db"))
+            initialize_database(engine)
+            owner_id = "00000000-0000-0000-0000-000000000091"
+            target_id = "00000000-0000-0000-0000-000000000092"
+            with engine.begin() as conn:
+                conn.execute(insert(users).values(id=owner_id,
+                    email="legacy@example.test", password_hash="test-only",
+                    role="owner", active=True))
+                conn.execute(insert(authorized_targets).values(
+                    id=target_id, owner_id=owner_id, kind="owned_private",
+                    label="Legacy fixture", origin="http://127.0.0.1:9097",
+                    authorization_reference="Historical owner authorization",
+                    authorization_state="owner_attested",
+                    execution_supported=True, active=True, created_at=100,
+                    revoked_at=None))
+                conn.execute(delete(schema_revisions).where(
+                    schema_revisions.c.version == 79))
+                conn.execute(text("DROP TABLE target_authorization_expiries"))
+            initialize_database(engine)
+            with engine.connect() as conn:
+                expiry = conn.execute(select(
+                    target_authorization_expiries.c.expires_at).where(
+                    target_authorization_expiries.c.target_id == target_id
+                )).scalar_one()
+            self.assertEqual(expiry, 100 + 30 * 86400)
+            engine.dispose()
 
 
 if __name__ == "__main__":

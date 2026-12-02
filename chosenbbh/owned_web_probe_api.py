@@ -67,6 +67,10 @@ def install_routes(app, engine, actor):
     def revoke_authorized_target(target_id: str, user=Depends(actor)):
         registry.revoke(user, target_id)
 
+    @app.post("/authorized-targets/{target_id}/renew")
+    def renew_authorized_target(target_id: str, user=Depends(actor)):
+        return registry.renew(user, target_id)
+
     @app.post("/owned-web-probe-jobs", status_code=202)
     def enqueue_owned_web_probe(data: ProbeJobInput, user=Depends(actor)):
         return {"job_id": queue.enqueue(user, data.target_id)}

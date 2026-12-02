@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 
 from .accounts import AccessDenied
 from .database import (authorized_targets as targets,
+    target_authorization_expiries as expiries,
     owned_web_probe_schedules as schedules, users,
     owned_web_probe_jobs as probe_jobs,
     owned_web_recheck_jobs as recheck_jobs)
@@ -25,6 +26,7 @@ _EXECUTABLE_PRIVATE_NETWORKS = tuple(ip_network(value) for value in (
     "192.168.0.0/16",
     "fc00::/7",
 ))
+AUTHORIZATION_TTL_SECONDS = 30 * 86400
 
 
 def _executable_private_address(address) -> bool:
@@ -61,10 +63,26 @@ def _private_origin(value: str) -> str:
         port = parsed.port
     except ValueError as error:
         raise ValueError("Target port is invalid") from error
+    if port == 0:
+        raise ValueError("Target port must be between 1 and 65535")
     host = parsed.hostname.lower()
     if ":" in host:
         host = f"[{host}]"
-    return f"{parsed.scheme.lower()}://{host}{':' + str(port) if port else ''}"
+    return f"{parsed.scheme.lower()}://{host}{':' + str(port) if port is not None else ''}"
+
+
+def backfill_expiries(conn) -> None:
+    """Expire legacy grants from their original creation time; never extend them."""
+    existing = select(expiries.c.target_id)
+    rows = conn.execute(select(targets.c.id, targets.c.owner_id,
+        targets.c.created_at).where(~targets.c.id.in_(existing))).mappings().all()
+    if rows:
+        conn.execute(insert(expiries), [{
+            "target_id": row["id"],
+            "expires_at": row["created_at"] + AUTHORIZATION_TTL_SECONDS,
+            "renewed_at": row["created_at"],
+            "renewed_by": row["owner_id"],
+        } for row in rows])
 
 
 class AuthorizedTargets:
@@ -100,6 +118,10 @@ class AuthorizedTargets:
                     authorization_state="owner_attested",
                     execution_supported=True, active=True, created_at=now,
                     revoked_at=None))
+                conn.execute(insert(expiries).values(
+                    target_id=identifier,
+                    expires_at=now + AUTHORIZATION_TTL_SECONDS,
+                    renewed_at=now, renewed_by=actor["id"]))
                 notify_team(conn, actor["id"], kind="target_authorized",
                     title="Owned target authorized",
                     body=f"{label.strip()} is available for bounded private checks.",
@@ -111,7 +133,9 @@ class AuthorizedTargets:
     def list(self, actor: dict) -> list[dict]:
         with self.engine.connect() as conn:
             owner_id = team_owner_id(conn, actor)
-            rows = conn.execute(select(targets).where(
+            rows = conn.execute(select(targets, expiries.c.expires_at,
+                expiries.c.renewed_at).join(
+                expiries, expiries.c.target_id == targets.c.id).where(
                 targets.c.owner_id == owner_id)
                 .order_by(targets.c.created_at.desc(), targets.c.id.desc())
             ).mappings().all()
@@ -120,12 +144,38 @@ class AuthorizedTargets:
     def get(self, actor: dict, identifier: str) -> dict:
         with self.engine.connect() as conn:
             owner_id = team_owner_id(conn, actor)
-            row = conn.execute(select(targets).where(
+            row = conn.execute(select(targets, expiries.c.expires_at,
+                expiries.c.renewed_at).join(
+                expiries, expiries.c.target_id == targets.c.id).where(
                 targets.c.id == identifier,
                 targets.c.owner_id == owner_id)).mappings().first()
         if row is None:
             raise AccessDenied("Authorized target unavailable")
         return self._public(row)
+
+    def renew(self, actor: dict, identifier: str) -> dict:
+        now = int(time.time())
+        with self.engine.begin() as conn:
+            self._owner(conn, actor)
+            target = conn.execute(select(targets.c.id).where(
+                targets.c.id == identifier,
+                targets.c.owner_id == actor["id"],
+                targets.c.active.is_(True),
+                targets.c.authorization_state == "owner_attested"
+            ).with_for_update()).first()
+            if target is None:
+                raise AccessDenied("Active authorized target unavailable")
+            changed = conn.execute(update(expiries).where(
+                expiries.c.target_id == identifier).values(
+                expires_at=now + AUTHORIZATION_TTL_SECONDS,
+                renewed_at=now, renewed_by=actor["id"])).rowcount
+            if changed != 1:
+                raise AccessDenied("Target authorization expiry unavailable")
+            notify_team(conn, actor["id"], kind="target_authorization_renewed",
+                title="Target authorization renewed",
+                body="Owned-target authorization is active for another 30 days.",
+                reference=identifier)
+        return self.get(actor, identifier)
 
     def revoke(self, actor: dict, identifier: str) -> None:
         with self.engine.begin() as conn:
@@ -176,4 +226,4 @@ class AuthorizedTargets:
         return {key: row[key] for key in (
             "id", "kind", "label", "origin", "authorization_reference",
             "authorization_state", "execution_supported", "active",
-            "created_at", "revoked_at")}
+            "created_at", "revoked_at", "expires_at", "renewed_at")}

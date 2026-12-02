@@ -103,6 +103,13 @@ authorized_targets = Table('authorized_targets', metadata,
                     '(active = FALSE AND revoked_at IS NOT NULL)',
                     name='authorized_target_active_revoke_pair'),
     UniqueConstraint('owner_id', 'origin'))
+target_authorization_expiries = Table('target_authorization_expiries', metadata,
+    Column('target_id', String(36), ForeignKey('authorized_targets.id'), primary_key=True),
+    Column('expires_at', BigInteger, nullable=False),
+    Column('renewed_at', BigInteger, nullable=False),
+    Column('renewed_by', String(36), ForeignKey('users.id'), nullable=False),
+    CheckConstraint('expires_at > renewed_at',
+                    name='target_authorization_expiry_order'))
 owned_web_probe_schedules = Table('owned_web_probe_schedules', metadata,
     Column('id', String(36), primary_key=True),
     Column('owner_id', String(36), ForeignKey('users.id'), nullable=False),

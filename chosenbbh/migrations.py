@@ -65,6 +65,7 @@ REVISIONS[76] = ('source_projects', 'source_security_jobs',
     'source_security_recheck_jobs')
 REVISIONS[77] = ('team_memberships',)
 REVISIONS[78] = ('emergency_stop_locks',)
+REVISIONS[79] = ('target_authorization_expiries',)
 
 
 def verify_table(conn, table, *, reflection=None):
@@ -134,6 +135,9 @@ def upgrade(engine):
                 backfill_emergency_stop_locks(conn)
                 from .control import remove_cross_team_grants
                 remove_cross_team_grants(conn)
+            if version == 79:
+                from .authorized_targets import backfill_expiries
+                backfill_expiries(conn)
             conn.execute(insert(schema_revisions).values(version=version, applied_at=int(time.time())))
             if version == 3:
                 conn.execute(insert(system_controls).values(id="global", emergency_stopped=False))
