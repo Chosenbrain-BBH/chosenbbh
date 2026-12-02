@@ -66,6 +66,7 @@ REVISIONS[76] = ('source_projects', 'source_security_jobs',
 REVISIONS[77] = ('team_memberships',)
 REVISIONS[78] = ('emergency_stop_locks',)
 REVISIONS[79] = ('target_authorization_expiries',)
+REVISIONS[80] = ('mfa_login_limits',)
 
 
 def verify_table(conn, table, *, reflection=None):

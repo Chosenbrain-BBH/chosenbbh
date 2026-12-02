@@ -557,6 +557,10 @@ audit_events = Table("audit_events", metadata,
 login_limits = Table("login_limits", metadata,
     Column("key", String(64), primary_key=True), Column("attempts", Integer, nullable=False),
     Column("window_start", Integer, nullable=False))
+mfa_login_limits = Table("mfa_login_limits", metadata,
+    Column("user_id", String(36), ForeignKey("users.id"), primary_key=True),
+    Column("attempts", Integer, nullable=False),
+    Column("window_start", Integer, nullable=False))
 schema_revisions = Table("schema_revisions", metadata,
     Column("version", Integer, primary_key=True), Column("applied_at", Integer, nullable=False))
 repository_authorizations = Table("repository_authorizations", metadata,

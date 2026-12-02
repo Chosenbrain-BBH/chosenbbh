@@ -158,7 +158,7 @@ owned-web job still exposed JSON and Markdown reports for five findings after
 its independent recheck; a fresh read-only source job and its independent proof
 both succeeded with one redacted finding; a monitoring schedule could be
 created, listed, and disabled; and a disposable reviewer invitation could be
-created, listed, and revoked. The release also passes all 84 automated backend
+created, listed, and revoked. The release also passes all 86 automated backend
 checks. This VPS exercise was isolated staging acceptance, not a switch of the
 existing production deployment.
 

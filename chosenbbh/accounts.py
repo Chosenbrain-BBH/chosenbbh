@@ -12,7 +12,8 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 
 from .database import (users, invitations, invitation_revocations, sessions,
-    audit_events, login_limits, mfa_sessions, team_memberships)
+    audit_events, login_limits, mfa_login_limits, mfa_sessions,
+    system_controls, team_memberships)
 
 
 class AccessDenied(ValueError):
@@ -65,19 +66,54 @@ def reserve_attempt(engine, identity, now, maximum=5):
         raise ValueError("Invalid login attempt limit")
     key = digest(identity)
     with engine.begin() as conn:
+        # Serialize bounded-cache eviction so attacker-controlled source and
+        # identity keys cannot turn the state cap into a global login outage.
+        locked = conn.execute(update(system_controls).where(
+            system_controls.c.id == "global").values(
+                emergency_stopped=system_controls.c.emergency_stopped))
+        if locked.rowcount != 1:
+            raise RuntimeError("Login limiter state is unavailable")
         conn.execute(delete(login_limits).where(
             login_limits.c.window_start <= now - 900))
         existing = conn.execute(select(login_limits.c.key).where(
             login_limits.c.key == key)).first()
-        if (existing is None and conn.execute(select(func.count()).select_from(
-                login_limits)).scalar_one() >= _MAX_LOGIN_LIMIT_ROWS):
-            raise AccessDenied("Login unavailable; retry later")
+        if existing is None:
+            count = conn.execute(select(func.count()).select_from(
+                login_limits)).scalar_one()
+            if count >= _MAX_LOGIN_LIMIT_ROWS:
+                evicted = conn.execute(select(login_limits.c.key).order_by(
+                    login_limits.c.window_start, login_limits.c.attempts,
+                    login_limits.c.key).limit(32)).scalars().all()
+                if not evicted:
+                    raise AccessDenied("Login unavailable; retry later")
+                conn.execute(delete(login_limits).where(
+                    login_limits.c.key.in_(evicted)))
         dialect_insert = postgres_insert if engine.dialect.name == "postgresql" else sqlite_insert
         conn.execute(dialect_insert(login_limits).values(key=key, attempts=0, window_start=now)
             .on_conflict_do_nothing(index_elements=[login_limits.c.key]))
         reserved = conn.execute(update(login_limits).where(login_limits.c.key == key,
             login_limits.c.attempts < maximum).values(
                 attempts=login_limits.c.attempts + 1))
+        if reserved.rowcount != 1:
+            raise AccessDenied("Login unavailable; retry later")
+
+
+def reserve_mfa_attempt(engine, user_id, now, maximum=5):
+    """Hard account-factor limit stored outside attacker-keyed cache state."""
+    if type(user_id) is not str or len(user_id) != 36:
+        raise AccessDenied("Login unavailable; retry later")
+    with engine.begin() as conn:
+        conn.execute(delete(mfa_login_limits).where(
+            mfa_login_limits.c.window_start <= now - 900))
+        dialect_insert = (postgres_insert if engine.dialect.name == "postgresql"
+                          else sqlite_insert)
+        conn.execute(dialect_insert(mfa_login_limits).values(
+            user_id=user_id, attempts=0, window_start=now).on_conflict_do_nothing(
+                index_elements=[mfa_login_limits.c.user_id]))
+        reserved = conn.execute(update(mfa_login_limits).where(
+            mfa_login_limits.c.user_id == user_id,
+            mfa_login_limits.c.attempts < maximum).values(
+                attempts=mfa_login_limits.c.attempts + 1))
         if reserved.rowcount != 1:
             raise AccessDenied("Login unavailable; retry later")
 
@@ -302,7 +338,6 @@ class Accounts:
             raise AccessDenied("Invalid credentials")
         token = secrets.token_urlsafe(32)
         try:
-            mfa_attempt_key = "mfa-factor:" + user["id"]
             with self.engine.begin() as conn:
                 if conn.execute(update(users).where(users.c.id == user["id"], users.c.active.is_(True)).values(active=True)).rowcount != 1:
                     raise AccessDenied("Invalid credentials")
@@ -312,7 +347,7 @@ class Accounts:
             # factor gate is reached only after password verification, so knowing
             # an email address alone cannot lock an account out.
             if mfa_enabled:
-                reserve_attempt(self.engine, mfa_attempt_key, now, 5)
+                reserve_mfa_attempt(self.engine, user["id"], now, 5)
             with self.engine.begin() as conn:
                 if conn.execute(update(users).where(users.c.id == user["id"],
                         users.c.active.is_(True)).values(active=True)).rowcount != 1:
@@ -331,8 +366,8 @@ class Accounts:
                     conn.execute(delete(login_limits).where(
                         login_limits.c.key == digest(account_key)))
                 if verified:
-                    conn.execute(delete(login_limits).where(
-                        login_limits.c.key == digest(mfa_attempt_key)))
+                    conn.execute(delete(mfa_login_limits).where(
+                        mfa_login_limits.c.user_id == user["id"]))
                 lifetime = 600 if self.require_mfa and not verified else 3600
                 conn.execute(insert(sessions).values(digest=digest(token), user_id=user["id"],
                     expires_at=now + lifetime, revoked=False))

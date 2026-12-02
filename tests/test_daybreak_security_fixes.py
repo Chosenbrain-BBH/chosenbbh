@@ -20,7 +20,8 @@ from chosenbbh.api import create_api
 from chosenbbh.authorized_targets import AuthorizedTargets
 from chosenbbh.control import ControlStore
 from chosenbbh.database import (initialize_database, make_engine, users, invitations,
-    system_controls, emergency_stop_locks, login_limits, account_mfa,
+    system_controls, emergency_stop_locks, login_limits, mfa_login_limits,
+    account_mfa,
     owned_web_probe_jobs,
     owned_web_recheck_jobs, source_security_jobs,
     source_security_recheck_jobs, target_authorization_expiries)
@@ -222,14 +223,13 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                             "controlled-owner-password", otp=f"{index:06d}",
                             source=f"198.51.100.{index + 1}")
             self.assertEqual(consume.call_count, 5)
-            factor_key = digest("mfa-factor:" + owner_id)
             with engine.connect() as conn:
                 self.assertEqual(conn.execute(select(
-                    login_limits.c.attempts).where(
-                        login_limits.c.key == factor_key)).scalar_one(), 5)
+                    mfa_login_limits.c.attempts).where(
+                        mfa_login_limits.c.user_id == owner_id)).scalar_one(), 5)
             with engine.begin() as conn:
-                conn.execute(update(login_limits).where(
-                    login_limits.c.key == factor_key).values(
+                conn.execute(update(mfa_login_limits).where(
+                    mfa_login_limits.c.user_id == owner_id).values(
                         window_start=int(time.time()) - 901))
             with patch("chosenbbh.accounts.password_matches",
                        return_value=True), patch.object(
@@ -240,8 +240,32 @@ class DaybreakSecurityFixTests(unittest.TestCase):
             self.assertEqual(accounts.authenticate(token)["id"], owner_id)
             with engine.connect() as conn:
                 self.assertIsNone(conn.execute(select(
-                    login_limits.c.key).where(
-                        login_limits.c.key == factor_key)).scalar_one_or_none())
+                    mfa_login_limits.c.user_id).where(
+                        mfa_login_limits.c.user_id == owner_id)).scalar_one_or_none())
+            engine.dispose()
+
+    def test_attacker_keyed_limiter_evicts_without_global_login_outage(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            owner_id = accounts.bootstrap_owner(
+                "owner@example.test", "controlled-owner-password")
+            now = int(time.time())
+            with engine.begin() as conn:
+                conn.execute(insert(login_limits), [{
+                    "key": hashlib.sha256(f"flood:{index}".encode()).hexdigest(),
+                    "attempts": 1, "window_start": now,
+                } for index in range(1000)])
+            with patch("chosenbbh.accounts.password_matches", return_value=True):
+                token = accounts.login("owner@example.test",
+                    "controlled-owner-password", source="203.0.113.91")
+            self.assertEqual(accounts.authenticate(token)["id"], owner_id)
+            with engine.connect() as conn:
+                self.assertLessEqual(conn.execute(select(func.count()).select_from(
+                    login_limits)).scalar_one(), 1000)
+                self.assertIsNotNone(conn.execute(select(login_limits.c.key).where(
+                    login_limits.c.key == digest(
+                        "source:203.0.113.91"))).scalar_one_or_none())
             engine.dispose()
 
     def test_rotating_sources_and_accounts_have_bounded_password_work_and_state(self):
@@ -622,6 +646,48 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                            check=True)
             with self.assertRaises(WebSourceDemoFailed):
                 _source_files(root, None)
+
+    def test_git_verification_disables_checkout_fsmonitor_commands(self):
+        from chosenbbh.bounty_lab_feed import (
+            DemoProgram, ORIGIN, verify_checkout)
+
+        with TemporaryDirectory() as directory:
+            parent = Path(directory).resolve()
+            repository = parent / "repository"
+            repository.mkdir()
+            subprocess.run(["/usr/bin/git", "-C", str(repository), "init", "-q"],
+                           check=True)
+            subprocess.run(["/usr/bin/git", "-C", str(repository), "config",
+                            "user.email", "fixture@example.test"], check=True)
+            subprocess.run(["/usr/bin/git", "-C", str(repository), "config",
+                            "user.name", "Fixture"], check=True)
+            source = repository / "sample.py"
+            source.write_text("print('owned fixture')\n")
+            subprocess.run(["/usr/bin/git", "-C", str(repository), "add",
+                            "sample.py"], check=True)
+            subprocess.run(["/usr/bin/git", "-C", str(repository), "commit",
+                            "-qm", "fixture"], check=True)
+            subprocess.run(["/usr/bin/git", "-C", str(repository), "remote",
+                            "add", "origin", ORIGIN], check=True)
+            commit = subprocess.run(["/usr/bin/git", "-C", str(repository),
+                "rev-parse", "HEAD"], check=True, capture_output=True,
+                text=True).stdout.strip()
+            marker = parent / "fsmonitor-executed"
+            monitor = parent / "hostile-fsmonitor"
+            monitor.write_text("#!/bin/sh\ntouch " + str(marker) + "\nexit 0\n")
+            monitor.chmod(0o700)
+            subprocess.run(["/usr/bin/git", "-C", str(repository), "config",
+                            "core.fsmonitor", str(monitor)], check=True)
+            current = datetime.now(timezone.utc)
+            program = DemoProgram("owned-fixture", "a" * 64, repository,
+                commit, current + timedelta(hours=2),
+                current + timedelta(hours=1), 30, 4096, 10, 4096)
+            self.assertEqual(verify_checkout(program),
+                             (1, len(source.read_bytes())))
+            self.assertFalse(marker.exists())
+            dispatcher = (Path(__file__).resolve().parents[1]
+                          / "chosenbbh/owned_test_dispatch.py").read_text()
+            self.assertIn('"core.fsmonitor=false"', dispatcher)
 
     def test_source_capture_bounds_entries_before_materializing_them(self):
         from chosenbbh.source_security_scan import _capture as source_capture

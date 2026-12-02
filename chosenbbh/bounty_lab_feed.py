@@ -200,7 +200,9 @@ def verify_checkout(program: DemoProgram) -> tuple[int, int]:
                        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
                        "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
         try:
-            return subprocess.run(["git", "-C", str(root), *args],
+            return subprocess.run(["git", "-c", "core.fsmonitor=false",
+                "-c", "core.hooksPath=/dev/null",
+                "-c", "core.untrackedCache=false", "-C", str(root), *args],
                 env=environment, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 timeout=5, check=True).stdout
         except (OSError, subprocess.CalledProcessError,

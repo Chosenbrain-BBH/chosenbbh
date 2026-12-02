@@ -729,12 +729,15 @@ def _review_scope(job: dict) -> tuple[ReviewedScope, AvailableArtifact | None]:
     path = expected_path.resolve(strict=True)
     if path != expected_path:
         raise OwnedTestDispatchDenied("Pinned source checkout path changed")
+    git = ["git", "-c", "core.fsmonitor=false",
+           "-c", "core.hooksPath=/dev/null",
+           "-c", "core.untrackedCache=false", "-C", str(path)]
     try:
-        revision = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"],
+        revision = subprocess.run([*git, "rev-parse", "HEAD"],
             check=True, capture_output=True, text=True, timeout=5).stdout.strip()
-        origin = subprocess.run(["git", "-C", str(path), "remote", "get-url", "origin"],
+        origin = subprocess.run([*git, "remote", "get-url", "origin"],
             check=True, capture_output=True, text=True, timeout=5).stdout.strip()
-        changes = subprocess.run(["git", "-C", str(path), "status", "--porcelain",
+        changes = subprocess.run([*git, "status", "--porcelain",
             "--untracked-files=normal"], check=True, capture_output=True,
             text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError) as exc:
