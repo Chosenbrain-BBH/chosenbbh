@@ -11,6 +11,9 @@ from chosenbbh.standalone_bootstrap import bootstrap
 from chosenbbh.standalone_entrypoint import (
     database_url, read_secret, StandaloneConfigurationError,
 )
+from chosenbbh.standalone_migrate import migrate
+from chosenbbh.database import make_engine, mfa_login_limits, schema_revisions
+from sqlalchemy import inspect, select
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +58,31 @@ class StandaloneProductTests(unittest.TestCase):
                                  allow_sqlite_test=True)
             self.assertEqual(created["state"], "owner_created")
             self.assertEqual(repeated["state"], "already_configured")
+
+    def test_standalone_migration_is_idempotent_and_current(self):
+        with TemporaryDirectory() as directory:
+            url = "sqlite:///" + str(Path(directory) / "upgrade.db")
+            self.assertEqual(migrate(url, allow_sqlite_test=True),
+                             {"schema": "current"})
+            self.assertEqual(migrate(url, allow_sqlite_test=True),
+                             {"schema": "current"})
+            engine = make_engine(url)
+            try:
+                self.assertTrue(inspect(engine).has_table(mfa_login_limits.name))
+                with engine.connect() as conn:
+                    self.assertIn(80, set(conn.execute(select(
+                        schema_revisions.c.version)).scalars()))
+            finally:
+                engine.dispose()
+
+    def test_existing_install_migrates_before_services_start(self):
+        installer = (ROOT / "install.sh").read_text()
+        migration = "compose run --rm api python -m chosenbbh.standalone_migrate"
+        services = ("compose up -d --build database api research-worker "
+                    "owned-web-probe-worker")
+        self.assertIn(migration, installer)
+        self.assertIn(services, installer)
+        self.assertLess(installer.index(migration), installer.index(services))
 
     def test_compose_is_self_contained_and_uses_only_pinned_images(self):
         text = (ROOT / "deployment/compose.standalone.yml").read_text()

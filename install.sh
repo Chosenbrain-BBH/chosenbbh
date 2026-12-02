@@ -270,6 +270,13 @@ ensure_security_config() {
 
 if [[ -f "$complete" ]]; then
   ensure_security_config
+  # Upgrade the persistent schema with the newly built release before any
+  # long-running service starts and enforces require_current(). The one-off
+  # container uses the same private database secret and isolated network as the
+  # API, and the additive migration is safe to repeat after an interrupted run.
+  compose build api
+  compose up -d database
+  compose run --rm api python -m chosenbbh.standalone_migrate
   compose up -d --build database api research-worker owned-web-probe-worker owned-web-recheck-worker source-security-worker source-security-recheck-worker scheduler caddy
   echo "ChosenBBH is running at https://$domain/app"
   exit 0
