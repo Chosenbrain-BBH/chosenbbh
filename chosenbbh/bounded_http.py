@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import multiprocessing
 import sys
 import time
@@ -10,6 +11,9 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHand
 
 
 MAX_BODY_BYTES = 65_536
+MAX_HEADER_BYTES = 65_536
+MAX_HEADER_LINE_BYTES = 4_096
+MAX_RESPONSE_HEADERS = 32
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -19,14 +23,29 @@ class _NoRedirect(HTTPRedirectHandler):
 
 def _request_child(sender, url, user_agent):
     try:
+        # This process performs one request, so tightening the stdlib parser is
+        # isolated from the API process. Bound work before headers are copied
+        # into a dictionary and sent through multiprocessing IPC.
+        http.client._MAXLINE = MAX_HEADER_LINE_BYTES
+        http.client._MAXHEADERS = MAX_RESPONSE_HEADERS
+
+        def headers(response):
+            pairs = list(response.headers.items())
+            total = sum(len(name.encode("utf-8", "replace"))
+                        + len(value.encode("utf-8", "replace")) + 4
+                        for name, value in pairs)
+            if len(pairs) > MAX_RESPONSE_HEADERS or total > MAX_HEADER_BYTES:
+                raise OSError("Owned web response headers exceeded their limit")
+            return dict(pairs)
+
         opener = build_opener(ProxyHandler({}), _NoRedirect())
         request = Request(url, headers={"User-Agent": user_agent})
         try:
             with opener.open(request, timeout=2) as response:
-                payload = (response.status, dict(response.headers),
+                payload = (response.status, headers(response),
                            response.read(MAX_BODY_BYTES + 1))
         except HTTPError as error:
-            payload = (error.code, dict(error.headers),
+            payload = (error.code, headers(error),
                        error.read(MAX_BODY_BYTES + 1))
         sender.send(("ok", payload))
     except BaseException as error:

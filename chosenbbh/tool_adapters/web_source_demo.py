@@ -169,21 +169,22 @@ def _source_files(root: Path, cancellation_check) -> tuple[dict[str, bytes], dic
         try:
             before = path.lstat()
             if (not stat.S_ISREG(before.st_mode) or path.is_symlink()
+                    or before.st_nlink != 1
                     or not 0 < before.st_size <= MAX_SOURCE_BYTES - total_bytes):
                 raise WebSourceDemoFailed("Local source size or type unavailable")
-            marker = (before.st_dev, before.st_ino, before.st_size,
+            marker = (before.st_dev, before.st_ino, before.st_nlink, before.st_size,
                       before.st_mtime_ns, before.st_ctime_ns)
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
             with os.fdopen(descriptor, "rb") as stream:
                 opened = os.fstat(stream.fileno())
-                if marker != (opened.st_dev, opened.st_ino, opened.st_size,
+                if marker != (opened.st_dev, opened.st_ino, opened.st_nlink, opened.st_size,
                               opened.st_mtime_ns, opened.st_ctime_ns):
                     raise WebSourceDemoFailed("Local source changed")
                 data = stream.read(MAX_SOURCE_BYTES - total_bytes + 1)
                 after = os.fstat(stream.fileno())
             now = path.lstat()
             for info in (after, now):
-                if marker != (info.st_dev, info.st_ino, info.st_size,
+                if marker != (info.st_dev, info.st_ino, info.st_nlink, info.st_size,
                               info.st_mtime_ns, info.st_ctime_ns):
                     raise WebSourceDemoFailed("Local source changed")
             if len(data) != before.st_size or len(data) + total_bytes > MAX_SOURCE_BYTES:

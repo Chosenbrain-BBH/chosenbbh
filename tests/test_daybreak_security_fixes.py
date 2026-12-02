@@ -144,6 +144,37 @@ class DaybreakSecurityFixTests(unittest.TestCase):
             self.assertEqual(matches.call_count, 20)
             engine.dispose()
 
+    def test_exhausted_source_cannot_consume_shared_login_capacity(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            with patch("chosenbbh.accounts.password_matches",
+                       return_value=False) as matches, patch(
+                       "chosenbbh.accounts.time.sleep"):
+                for index in range(220):
+                    with self.assertRaises(AccessDenied):
+                        accounts.login(f"missing{index}@example.test",
+                            "wrong-password-value", source="198.51.100.7")
+            self.assertEqual(matches.call_count, 20)
+            with engine.connect() as conn:
+                self.assertIsNone(conn.execute(select(login_limits.c.key).where(
+                    login_limits.c.key == digest(
+                        "global-login-work"))).scalar_one_or_none())
+            engine.dispose()
+
+    def test_invalid_invitations_do_not_allocate_limiter_rows(self):
+        with TemporaryDirectory() as directory:
+            engine = self._engine(directory)
+            accounts = Accounts(engine)
+            for index in range(25):
+                with self.assertRaises(AccessDenied):
+                    accounts.register(f"invalid-invitation-{index:04d}-value",
+                        "member@example.test", "controlled-member-password")
+            with engine.connect() as conn:
+                self.assertEqual(conn.execute(select(func.count()).select_from(
+                    login_limits)).scalar_one(), 0)
+            engine.dispose()
+
     def test_rotating_sources_cannot_bypass_account_login_limit(self):
         with TemporaryDirectory() as directory:
             engine = self._engine(directory)
@@ -177,11 +208,11 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                     with self.assertRaises(AccessDenied):
                         accounts.login(f"missing{index}@example.test", "wrong-password-value",
                             source=f"198.51.{index // 250}.{index % 250 + 1}")
-            self.assertEqual(matches.call_count, 200)
+            self.assertEqual(matches.call_count, 220)
             with engine.connect() as conn:
                 self.assertLessEqual(conn.execute(select(
                     func.count()).select_from(
-                        login_limits)).scalar_one(), 601)
+                        login_limits)).scalar_one(), 440)
             engine.dispose()
 
     def test_existing_account_cannot_receive_reusable_registration_work(self):
@@ -340,13 +371,51 @@ class DaybreakSecurityFixTests(unittest.TestCase):
             "filename": "sample.py", "line_number": 1, "test_id": "B105",
             "issue_text": "Possible hardcoded password: " + secret,
             "issue_severity": "LOW", "issue_confidence": "MEDIUM",
-        }]}).encode()
+        }], "errors": [], "metrics": {"_totals": {}, "sample.py": {}}}).encode()
         with patch("chosenbbh.source_security_scan._run_bandit",
                    return_value=(1, output)):
             findings, status = _bandit({"sample.py": b"password = 'secret'\n"})
         self.assertEqual(status["status"], "completed")
         self.assertNotIn(secret, json.dumps(findings))
         self.assertIn("Bandit B105 reported", findings[0]["message"])
+
+    def test_bandit_fails_closed_on_errors_or_missing_file_coverage(self):
+        error_output = json.dumps({"results": [], "errors": [{"filename":
+            "sample.py", "reason": "syntax"}], "metrics": {"_totals": {}}}).encode()
+        with patch("chosenbbh.source_security_scan._run_bandit",
+                   return_value=(1, error_output)):
+            findings, status = _bandit({"sample.py": b"not python !!!\n"})
+        self.assertEqual(findings, [])
+        self.assertEqual(status["status"], "failed")
+
+        incomplete = json.dumps({"results": [], "errors": [],
+            "metrics": {"_totals": {}, "first.py": {}}}).encode()
+        with patch("chosenbbh.source_security_scan._run_bandit",
+                   return_value=(0, incomplete)):
+            findings, status = _bandit({"first.py": b"pass\n",
+                                        "second.py": b"pass\n"})
+        self.assertEqual(findings, [])
+        self.assertEqual(status["status"], "failed")
+
+    def test_legacy_source_commitments_and_anchors_hide_literals(self):
+        import ast
+        from chosenbbh.research import source_commitment, redacted_finding_anchor
+
+        with patch.dict(os.environ, {"CHOSENBBH_SOURCE_MANIFEST_KEY":
+                "first-private-source-manifest-key-00000001"}, clear=False):
+            first = source_commitment(b"password = 'guess-one'\n")
+        with patch.dict(os.environ, {"CHOSENBBH_SOURCE_MANIFEST_KEY":
+                "second-private-source-manifest-key-0000002"}, clear=False):
+            second = source_commitment(b"password = 'guess-one'\n")
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(first, hashlib.sha256(
+            b"password = 'guess-one'\n").hexdigest())
+
+        first_statement = ast.parse("password = 'guess-one'").body[0]
+        second_statement = ast.parse("password = 'guess-two'").body[0]
+        _, first_anchor = redacted_finding_anchor([], first_statement, "B105", 1)
+        _, second_anchor = redacted_finding_anchor([], second_statement, "B105", 1)
+        self.assertEqual(first_anchor, second_anchor)
 
     def test_source_line_hash_does_not_change_with_secret_literal(self):
         from chosenbbh.source_security_scan import _fixed_checks
@@ -464,10 +533,48 @@ class DaybreakSecurityFixTests(unittest.TestCase):
     def test_bandit_uses_files_and_source_workers_have_memory_limits(self):
         root = Path(__file__).resolve().parents[1]
         scanner = (root / 'chosenbbh/source_security_scan.py').read_text()
+        research = (root / 'chosenbbh/research.py').read_text()
         compose = (root / 'deployment/compose.standalone.yml').read_text()
         self.assertIn('tempfile.TemporaryFile()', scanner)
         self.assertNotIn('stdout=subprocess.PIPE', scanner)
-        self.assertGreaterEqual(compose.count('mem_limit: 1g'), 2)
+        self.assertIn('tempfile.TemporaryFile()', research)
+        self.assertNotIn('capture_output=True', research)
+        self.assertNotIn('stdout=subprocess.PIPE', research)
+        self.assertGreaterEqual(compose.count('mem_limit: 1g'), 3)
+
+    def test_legacy_source_capture_rejects_hardlinks(self):
+        from chosenbbh.policy import PolicyDenied
+        from chosenbbh.research import capture_repository
+
+        with TemporaryDirectory() as directory:
+            parent = Path(directory)
+            root = parent / "approved"
+            root.mkdir()
+            outside = parent / "neighbor.py"
+            outside.write_text("secret = 'outside-approved-root'\n")
+            os.link(outside, root / "linked.py")
+            grant = RepositoryGrant("owner", "program", root, "owned fixture",
+                datetime.now(timezone.utc) + timedelta(minutes=5), True)
+            with self.assertRaises(PolicyDenied):
+                capture_repository(grant, "owner", "program")
+
+    def test_tracked_web_source_capture_rejects_hardlinks(self):
+        from chosenbbh.tool_adapters.web_source_demo import (
+            WebSourceDemoFailed, _source_files)
+
+        with TemporaryDirectory() as directory:
+            parent = Path(directory)
+            root = parent / "repository"
+            root.mkdir()
+            subprocess.run(["/usr/bin/git", "-C", str(root), "init", "-q"],
+                           check=True)
+            outside = parent / "neighbor.ts"
+            outside.write_text("const privateValue = 'outside';\n")
+            os.link(outside, root / "linked.ts")
+            subprocess.run(["/usr/bin/git", "-C", str(root), "add", "linked.ts"],
+                           check=True)
+            with self.assertRaises(WebSourceDemoFailed):
+                _source_files(root, None)
 
     def test_source_capture_bounds_entries_before_materializing_them(self):
         from chosenbbh.source_security_scan import _capture as source_capture
@@ -798,6 +905,32 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                 request('http://127.0.0.1:' + str(server.server_address[1]),
                     user_agent='ChosenBBH-Test/1', deadline_seconds=0.2)
             self.assertLess(time.monotonic() - started, 1.5)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(1)
+
+    def test_owned_web_request_rejects_oversized_header_sets(self):
+        from chosenbbh.bounded_http import request
+
+        class TooManyHeaders(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.recv(4096)
+                lines = [b"HTTP/1.1 200 OK"]
+                lines.extend(f"X-Test-{index}: value".encode()
+                             for index in range(40))
+                self.request.sendall(b"\r\n".join(lines)
+                                     + b"\r\nContent-Length: 0\r\n\r\n")
+
+        server = socketserver.ThreadingTCPServer(('127.0.0.1', 0),
+                                                 TooManyHeaders)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(OSError):
+                request('http://127.0.0.1:' + str(server.server_address[1]),
+                    user_agent='ChosenBBH-Test/1')
         finally:
             server.shutdown()
             server.server_close()

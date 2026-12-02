@@ -152,6 +152,16 @@ A fresh disposable Docker installation has passed the real HTTPS owner workflow:
 - team notifications; and
 - persistence across an application rebuild.
 
+The same release was then upgraded in place in an isolated staging stack on an
+existing Linux VPS. The HTTPS dashboard returned successfully; the preserved
+owned-web job still exposed JSON and Markdown reports for five findings after
+its independent recheck; a fresh read-only source job and its independent proof
+both succeeded with one redacted finding; a monitoring schedule could be
+created, listed, and disabled; and a disposable reviewer invitation could be
+created, listed, and revoked. The release also passes all 83 automated backend
+checks. This VPS exercise was isolated staging acceptance, not a switch of the
+existing production deployment.
+
 The fixtures were local and owned. This acceptance does not claim a third-party
 vulnerability, public target authorization, report submission, or bounty income.
 

@@ -204,7 +204,6 @@ class Accounts:
         email = normalize_email(email)
         token_digest = digest(token)
         now = int(time.time())
-        reserve_attempt(self.engine, "registration:" + token_digest, now, 3)
         duplicate = False
         with self.engine.begin() as conn:
             available = conn.execute(select(invitations).where(invitations.c.digest == token_digest,
@@ -224,6 +223,10 @@ class Accounts:
             raise AccessDenied("Invitation is invalid or unavailable")
         if duplicate:
             raise AccessDenied("Invitation is invalid or unavailable")
+        # Invalid attacker-selected invitation strings must not allocate durable
+        # limiter rows. Only an existing, email-bound invitation reaches this
+        # invitation-specific retry gate.
+        reserve_attempt(self.engine, "registration:" + token_digest, now, 3)
         encoded = password_hash(password)
         identifier = str(uuid.uuid4())
         try:
@@ -274,8 +277,6 @@ class Accounts:
         source_key = "source:" + source
         identity_key = "source-identity:" + source + ":" + email
         account_key = "account:" + email
-        global_key = "global-login-work"
-        reserve_attempt(self.engine, global_key, now, 200)
         reserve_attempt(self.engine, source_key, now, 20)
         # Bind the narrow account bucket to the request source. A remote caller
         # cannot lock the owner out from every other network merely by knowing
@@ -291,7 +292,13 @@ class Accounts:
         finally:
             _PASSWORD_WORK_SLOTS.release()
         if not user or not valid or not user["active"]:
-            delay_failed_attempt(self.engine, account_key, now)
+            if user:
+                delay_failed_attempt(self.engine, account_key, now)
+            else:
+                # Unknown attacker-selected identities already consumed the
+                # source-bound gates and the same password-hash work. Do not
+                # allocate one durable account row for every invented email.
+                time.sleep(0.05)
             raise AccessDenied("Invalid credentials")
         token = secrets.token_urlsafe(32)
         try:
@@ -305,10 +312,6 @@ class Accounts:
                 # ceiling, but it must not erase failures against other accounts.
                 conn.execute(update(login_limits).where(
                     login_limits.c.key == digest(source_key),
-                    login_limits.c.attempts > 0).values(
-                        attempts=login_limits.c.attempts - 1))
-                conn.execute(update(login_limits).where(
-                    login_limits.c.key == digest(global_key),
                     login_limits.c.attempts > 0).values(
                         attempts=login_limits.c.attempts - 1))
                 conn.execute(delete(login_limits).where(

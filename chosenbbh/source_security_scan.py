@@ -430,7 +430,24 @@ def _bandit(captured: dict[str, bytes], authorization_check=None) -> tuple[list[
         except (UnicodeError, ValueError, RecursionError):
             return [], {"status": "failed", "files": len(python_files)}
         rows = report.get("results") if isinstance(report, dict) else None
-        if not isinstance(rows, list):
+        errors = report.get("errors") if isinstance(report, dict) else None
+        metrics = report.get("metrics") if isinstance(report, dict) else None
+        if (not isinstance(rows, list) or errors != []
+                or not isinstance(metrics, dict)):
+            return [], {"status": "failed", "files": len(python_files)}
+        covered = set()
+        for filename in metrics:
+            if filename == "_totals":
+                continue
+            try:
+                candidate = Path(filename)
+                if not candidate.is_absolute():
+                    candidate = workspace / candidate
+                covered.add(candidate.resolve().relative_to(
+                    workspace.resolve()).as_posix())
+            except (TypeError, ValueError, OSError):
+                return [], {"status": "failed", "files": len(python_files)}
+        if covered != set(python_files):
             return [], {"status": "failed", "files": len(python_files)}
         findings = []
         for row in rows[:MAX_FINDINGS]:

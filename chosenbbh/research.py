@@ -3,9 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -30,6 +32,37 @@ from .source_call_sites import index as index_calls, capture as capture_calls, M
 
 class AnalyzerUnavailable(RuntimeError):
     """Local installation is unavailable; no research attempt should start."""
+
+
+MAX_BANDIT_OUTPUT = 20_000_000
+_PROCESS_MANIFEST_KEY = secrets.token_bytes(32)
+
+
+def source_commitment(content: bytes) -> str:
+    """Keyed, API-safe identity for private source bytes.
+
+    Production uses the persistent installer-managed key. Development and tests
+    use a process-private key so a persisted digest is never an offline oracle
+    for a low-entropy source literal.
+    """
+    configured = os.environ.get("CHOSENBBH_SOURCE_MANIFEST_KEY", "")
+    if configured:
+        if len(configured) < 32:
+            raise AnalyzerUnavailable("Private source commitment key is invalid")
+        key = configured.encode("utf-8")
+    elif os.environ.get("CHOSENBBH_ENV") == "production":
+        raise AnalyzerUnavailable("Private source commitment key is unavailable")
+    else:
+        key = _PROCESS_MANIFEST_KEY
+    return hmac.new(key, b"legacy-source-v1\0" + content,
+                    hashlib.sha256).hexdigest()
+
+
+def redacted_finding_anchor(scopes, statement, rule_id, line):
+    redacted = _RedactedLiterals().visit(copy.deepcopy(statement))
+    encoded = json.dumps([scopes, ast.dump(redacted, include_attributes=False),
+                          rule_id, line], ensure_ascii=True)
+    return redacted, hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def require_source_analyzer():
@@ -99,7 +132,7 @@ def capture_repository(grant: RepositoryGrant, owner_id: str, program_id: str, *
 
     def metadata(info):
         return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
-            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
     def open_root():
         current = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
@@ -139,7 +172,8 @@ def capture_repository(grant: RepositoryGrant, owner_id: str, program_id: str, *
                     child = os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=descriptor)
                     with os.fdopen(child, "rb") as source:
                         info = os.fstat(source.fileno())
-                        if not stat.S_ISREG(info.st_mode) or info.st_size > grant.max_bytes - total_bytes:
+                        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                                or info.st_size > grant.max_bytes - total_bytes):
                             raise PolicyDenied("Repository file type or byte limit is invalid")
                         content = source.read(grant.max_bytes - total_bytes + 1)
                         if len(content) != info.st_size or metadata(info) != metadata(os.fstat(source.fileno())):
@@ -209,7 +243,8 @@ def scan_repository(grant: RepositoryGrant, owner_id: str, program_id: str, *, c
             "analysis_profile": "bandit-default-ignore-nosec-isolated-ast-v2",
             "source_binding_profile": BINDING_PROFILE,
             "source_parameter_profile": PARAMETER_PROFILE,
-            "source_manifest": {name: hashlib.sha256(content).hexdigest() for name, content in sources.items()},
+            "source_manifest": {name: source_commitment(content)
+                                for name, content in sources.items()},
             "analyzed_files": len(sources),
             "asset_intelligence": import_inventory(sources, cancellation_check=cancellation_check)}
     base['asset_changes'] = compare_sources(base, prior_result)
@@ -235,32 +270,36 @@ def scan_repository(grant: RepositoryGrant, owner_id: str, program_id: str, *, c
         # Quiet mode disables Bandit's progress renderer, which otherwise
         # prefixes large scans' JSON with human-readable stdout.
         command = [sys.executable, "-I", "-m", "bandit", "-q", "-r", str(snapshot), "-f", "json", "--ignore-nosec"]
-        if cancellation_check is None:
-            result = subprocess.run(command, cwd=directory, capture_output=True, text=True, timeout=60)
-        else:
-            process = subprocess.Popen(command, cwd=directory, stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, text=True)
+        with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
+            process = subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL,
+                stdout=stdout_file, stderr=stderr_file, start_new_session=True)
             deadline = time.monotonic() + 60
             try:
-                while True:
-                    cancellation_check()
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                while process.poll() is None:
+                    if cancellation_check:
+                        cancellation_check()
+                    if time.monotonic() >= deadline:
                         raise subprocess.TimeoutExpired(command, 60)
-                    try:
-                        stdout, stderr = process.communicate(timeout=min(1, remaining))
-                        result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
+                    if (stdout_file.tell() > MAX_BANDIT_OUTPUT
+                            or stderr_file.tell() > MAX_BANDIT_OUTPUT):
+                        raise RuntimeError("Bandit output exceeded its storage limit")
+                    time.sleep(0.05)
             finally:
                 if process.poll() is None:
                     process.terminate()
                     try:
-                        process.communicate(timeout=5)
+                        process.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         process.kill()
-                        process.communicate()
+                        process.wait(timeout=5)
+            if (stdout_file.tell() > MAX_BANDIT_OUTPUT
+                    or stderr_file.tell() > MAX_BANDIT_OUTPUT):
+                raise RuntimeError("Bandit output exceeded its storage limit")
+            stdout_file.seek(0)
+            stderr_file.seek(0)
+            result = subprocess.CompletedProcess(command, process.returncode,
+                stdout_file.read(MAX_BANDIT_OUTPUT + 1).decode("utf-8", "strict"),
+                stderr_file.read(MAX_BANDIT_OUTPUT + 1).decode("utf-8", "replace"))
         if result.returncode not in {0, 1}:
             raise RuntimeError("Bandit execution failed: " + result.stderr[:1000])
         try:
@@ -300,14 +339,14 @@ def scan_repository(grant: RepositoryGrant, owner_id: str, program_id: str, *, c
             scopes = [node.name for node in nodes
                       if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
                       and node.lineno <= line <= getattr(node, "end_lineno", node.lineno)]
-            anchor = json.dumps([scopes, ast.dump(statement, include_attributes=False)], ensure_ascii=True)
-            root_cause_sha256 = hashlib.sha256(anchor.encode()).hexdigest()
+            redacted_statement, root_cause_sha256 = redacted_finding_anchor(
+                scopes, statement, item["test_id"], item["line_number"])
             parameter_paths = capture_parameters(nodes, statement, base['source_manifest'][relative],
                 root_cause_sha256=root_cause_sha256,
                 remaining_characters=MAX_SCAN_PARAMETER_CHARACTERS-parameter_characters,
                 cancellation_check=cancellation_check)
             parameter_characters += parameter_paths.get('stored_identifier_characters', 0)
-            excerpt = ast.unparse(_RedactedLiterals().visit(copy.deepcopy(statement)))
+            excerpt = ast.unparse(redacted_statement)
             source_context = capture_context(nodes, statement, base['source_manifest'][relative],
                 remaining_characters=MAX_SCAN_CHARACTERS - context_characters,
                 cancellation_check=cancellation_check)
@@ -325,7 +364,7 @@ def scan_repository(grant: RepositoryGrant, owner_id: str, program_id: str, *, c
                 # rule identity rather than source-derived prose or code excerpts.
                 "observation": f"Bandit reported candidate rule {item['test_id']} ({item['test_name']})",
                 "status": "suspected",
-                "source_sha256": hashlib.sha256(sources[relative]).hexdigest(),
+                "source_sha256": base["source_manifest"][relative],
                 "root_cause_sha256": root_cause_sha256,
                 "source_statement_redacted": excerpt[:2000],
                 "source_statement_truncated": len(excerpt) > 2000,

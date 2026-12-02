@@ -90,6 +90,7 @@ services:
   research-worker:
     <<: *app
     command: ["python", "-m", "chosenbbh.worker"]
+    mem_limit: 1g
     volumes:
       - type: bind
         source: ${CHOSENBBH_RESEARCH_ROOT:?Set the authorized source directory}

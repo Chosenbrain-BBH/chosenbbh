@@ -9,7 +9,7 @@ import tempfile
 import time
 from .development import _directory, _git, _inventory, _path, MAX_SOURCE_FILE_BYTES
 from .improvements import SoftwareImprovements, REQUIRED_GATES, digest
-from .research import RepositoryGrant, scan_repository
+from .research import RepositoryGrant, scan_repository, source_commitment
 from .software_checks import SoftwareChecks, VERSION
 from .software_syntax import check as compile_snapshot, MAX_FILE_BYTES, MAX_BATCH_BYTES
 
@@ -67,6 +67,10 @@ def manifest(files):
     return {name:hashlib.sha256(item['content']).hexdigest() for name, item in files.items()}
 
 
+def private_manifest(files):
+    return {name:source_commitment(item['content']) for name, item in files.items()}
+
+
 def _python_batches(files):
     """Cover the complete staged Python inventory within each scanner allowance."""
     python = {name:item for name,item in sorted(files.items()) if name.endswith('.py')}
@@ -110,7 +114,7 @@ def scan_snapshot(files, actor, program_id, checkpoint, tool_version):
             or {item['component']:item['source_sha256'] for item in syntax['outcomes']} != manifest(python)):
         raise ValueError('Compilation did not cover the complete snapshot')
     if not syntax['all_compiled']:
-        return {'python_manifest':manifest(python), 'analyzed_files':0, 'elapsed_ms':None,
+        return {'python_manifest':private_manifest(python), 'analyzed_files':0, 'elapsed_ms':None,
             'observations':None, 'static_analysis_status':'not_run_compile_errors',
             'compilation':syntax, 'vulnerability_validation_performed':False}
     observations, observed, elapsed = [], {}, 0
@@ -127,7 +131,7 @@ def scan_snapshot(files, actor, program_id, checkpoint, tool_version):
             started = time.monotonic()
             result = scan_repository(grant, actor['id'], program_id, cancellation_check=checkpoint)
             elapsed += int((time.monotonic()-started)*1000)
-        if (result['source_manifest'] != manifest(batch) or result['tool_version'] != tool_version
+        if (result['source_manifest'] != private_manifest(batch) or result['tool_version'] != tool_version
                 or result['analysis_profile'] != PROFILE or result['scan_outcome'] != 'scanned'):
             raise ValueError('Static inspection batch snapshot/tool provenance differs')
         fields = ('component', 'line', 'rule_id', 'severity', 'confidence', 'source_sha256', 'root_cause_sha256')
@@ -136,7 +140,7 @@ def scan_snapshot(files, actor, program_id, checkpoint, tool_version):
             raise ValueError('Repeated inspection batch component')
         observed.update(result['source_manifest'])
     checkpoint()
-    if observed != manifest(python):
+    if observed != private_manifest(python):
         raise ValueError('Static inspection did not cover the complete snapshot')
     return {'python_manifest':observed, 'analyzed_files':len(python),
         'static_analysis_status':'completed', 'compilation':syntax,
