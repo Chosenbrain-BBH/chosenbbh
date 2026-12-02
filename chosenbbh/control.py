@@ -163,6 +163,7 @@ class ControlStore:
 
     def list_grants(self, actor, record_id):
         with self.engine.connect() as conn:
+            team_owner_id(conn, actor)
             owned = conn.execute(select(records.c.id).where(records.c.id == record_id,
                 records.c.owner_id == actor['id'])).first()
             if actor['role'] == 'reviewer' or not owned:
@@ -195,6 +196,7 @@ class ControlStore:
 
     def revoke(self, actor, record_id, recipient_id):
         with self.engine.begin() as conn:
+            team_owner_id(conn, actor)
             conn.execute(update(records).where(records.c.id == record_id,
                 records.c.owner_id == actor['id']).values(created_at=records.c.created_at))
             owned = conn.execute(select(records.c.id).where(records.c.id == record_id,

@@ -697,9 +697,16 @@ class DaybreakSecurityFixTests(unittest.TestCase):
                 owner_id, 'program', 'finding', {'title': 'private evidence'})
             store.grant(owner, record_id, member_id)
             self.assertEqual(store.get_record(member, record_id)['id'], record_id)
+            member_record_id = store.record(
+                member_id, 'program', 'finding', {'title': 'member evidence'})
+            self.assertEqual(store.list_grants(member, member_record_id), [])
             accounts.revoke_invitation(owner, digest(invitation))
             with self.assertRaises(AccessDenied):
                 store.get_record(member, record_id)
+            with self.assertRaises(AccessDenied):
+                store.list_grants(member, member_record_id)
+            with self.assertRaises(AccessDenied):
+                store.revoke(member, member_record_id, owner_id)
             engine.dispose()
 
     def test_revoking_target_cancels_jobs_and_request_callbacks(self):
