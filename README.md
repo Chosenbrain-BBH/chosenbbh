@@ -43,7 +43,7 @@ published after each release together with the bootstrap SHA-256. Do not pipe a
 mutable branch directly into a shell.
 
 ```bash
-release_commit='ddbe18cd1e36336693f95089ca41a2e8d9e6bbc1'
+release_commit='e1da4b3edbb51164e608e2d1dda39d3133478d0b'
 bootstrap_sha256='e7b8710737a672bdf7df4e488bcdae8bc0d32437fccd410fc5576b47b9b7f480'
 curl -fsSLo /tmp/chosenbbh-bootstrap.sh "https://raw.githubusercontent.com/Chosenbrain-BBH/chosenbbh/${release_commit}/bootstrap.sh" && \
   printf '%s  %s\n' "$bootstrap_sha256" /tmp/chosenbbh-bootstrap.sh | sha256sum -c - && \
