@@ -101,7 +101,7 @@ secure_directory() {
 }
 
 require_safe_file_or_missing() {
-  local path="$1" owner links
+  local path="$1" alternate_owner="${2:-}" owner links
   if [[ -e "$path" || -L "$path" ]]; then
     [[ -f "$path" && ! -L "$path" ]] || {
       echo "Unsafe installation file: $path" >&2
@@ -109,7 +109,8 @@ require_safe_file_or_missing() {
     }
     owner="$(stat -c '%u' -- "$path")"
     links="$(stat -c '%h' -- "$path")"
-    [[ "$owner" == "$current_uid" && "$links" == "1" ]] || {
+    [[ ( "$owner" == "$current_uid" || ( -n "$alternate_owner" && "$owner" == "$alternate_owner" ) ) \
+          && "$links" == "1" ]] || {
       echo "Installation file has unsafe ownership or links: $path" >&2
       exit 1
     }
@@ -166,10 +167,11 @@ fi
 require_safe_file_or_missing "$complete"
 secure_directory "$private"
 secure_directory "$research"
-for private_file in "$compose_env" "$app_env" "$postgres_password_file" \
-    "$owner_password_file"; do
+for private_file in "$compose_env" "$app_env"; do
   require_safe_file_or_missing "$private_file"
 done
+require_safe_file_or_missing "$postgres_password_file" 10001
+require_safe_file_or_missing "$owner_password_file" 10001
 
 compose() {
   docker compose --project-name chosenbbh --env-file "$compose_env" -f "$compose_file" "$@"
@@ -285,6 +287,26 @@ cleanup_owner_password() {
 trap cleanup_owner_password EXIT
 
 compose build api
+
+prepare_container_secret() {
+  local path="$1" details
+  chmod 400 "$path"
+  docker run --rm --read-only --network none \
+    --cap-drop ALL --cap-add CHOWN \
+    --security-opt no-new-privileges:true \
+    --user 0:0 \
+    --mount "type=bind,source=$path,target=/run/chosenbbh-secret" \
+    --entrypoint /usr/bin/chown \
+    chosenbbh-local:latest 10001:10001 /run/chosenbbh-secret
+  details="$(stat -c '%u %g %a' -- "$path")"
+  [[ "$details" == "10001 10001 400" ]] || {
+    echo "Could not prepare a container-readable private secret" >&2
+    exit 1
+  }
+}
+
+prepare_container_secret "$postgres_password_file"
+prepare_container_secret "$owner_password_file"
 compose up -d database
 compose --profile setup run --rm bootstrap
 compose up -d api research-worker owned-web-probe-worker owned-web-recheck-worker source-security-worker source-security-recheck-worker scheduler caddy
